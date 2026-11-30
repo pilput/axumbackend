@@ -6,7 +6,7 @@
 use crate::clients::openrouter::{self, OpenRouterMessage};
 use crate::dto::ai::GenerateArticleRequest;
 
-/// Generation always uses the configured default model at this temperature.
+/// Generation always runs at this temperature, whatever the model.
 pub const ARTICLE_TEMPERATURE: f64 = 0.7;
 
 pub const TONE_CHOICES: [&str; 4] = ["informative", "professional", "casual", "storytelling"];
@@ -86,8 +86,8 @@ pub fn is_available() -> bool {
     openrouter::is_available(None)
 }
 
-/// The model reported in `ai_complete` (the configured default).
-pub fn model_name() -> String {
+/// The configured default model (`OPENROUTER_DEFAULT_MODEL`), empty when unset.
+pub fn default_model() -> String {
     openrouter::effective_model(None).unwrap_or_default()
 }
 

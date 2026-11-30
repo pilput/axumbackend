@@ -7,6 +7,7 @@ use serde::Deserialize;
 const PROMPT_MIN_CHARS: usize = 3;
 const PROMPT_MAX_CHARS: usize = 2000;
 const TITLE_MAX_CHARS: usize = 200;
+const MODEL_MAX_CHARS: usize = 200;
 
 /// `prompt` is required and 3..=2000 characters once trimmed.
 fn validate_prompt<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
@@ -31,6 +32,16 @@ fn validate_title<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
     }
 }
 
+/// Optional `model`: at most 200 characters once trimmed (blank means the
+/// default model).
+fn validate_model<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
+    if value.as_ref().trim().chars().count() > MODEL_MAX_CHARS {
+        Err(garde::Error::new(format!("max:{MODEL_MAX_CHARS}")))
+    } else {
+        Ok(())
+    }
+}
+
 /// `omitempty,oneof=...`: empty means "use the default".
 fn optional_oneof(value: &str, choices: &[&str]) -> garde::Result {
     if value.is_empty() || choices.contains(&value) {
@@ -48,8 +59,9 @@ fn validate_length<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
     optional_oneof(value.as_ref(), &LENGTH_CHOICES)
 }
 
-/// `POST /api/ai/generate-article` body. There is deliberately no model or
-/// temperature: generation always uses the configured default model.
+/// `POST /api/ai/generate-article` body. `model` is an OpenRouter model id
+/// (checked against the catalogue by the handler); absent or blank means the
+/// configured default. There is deliberately no temperature.
 #[derive(Debug, Default, Deserialize, Validate)]
 #[serde(default)]
 pub struct GenerateArticleRequest {
@@ -61,6 +73,8 @@ pub struct GenerateArticleRequest {
     pub length: Option<String>,
     #[garde(inner(custom(validate_title)))]
     pub title: Option<String>,
+    #[garde(inner(custom(validate_model)))]
+    pub model: Option<String>,
 }
 
 impl GenerateArticleRequest {
@@ -129,6 +143,20 @@ mod tests {
         assert_eq!(
             tags(r#"{"prompt":"abc","length":"huge"}"#),
             pair("Length", "oneof")
+        );
+    }
+
+    #[test]
+    fn model_is_optional_and_capped_at_200_chars() {
+        assert!(tags(r#"{"prompt":"abc","model":""}"#).is_empty());
+        let padded = format!("  {}  ", "m".repeat(200));
+        assert!(tags(&format!(r#"{{"prompt":"abc","model":"{padded}"}}"#)).is_empty());
+        let ok = "m".repeat(200);
+        assert!(tags(&format!(r#"{{"prompt":"abc","model":"{ok}"}}"#)).is_empty());
+        let long = "m".repeat(201);
+        assert_eq!(
+            tags(&format!(r#"{{"prompt":"abc","model":"{long}"}}"#)),
+            pair("Model", "max")
         );
     }
 

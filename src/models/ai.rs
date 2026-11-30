@@ -7,6 +7,30 @@ pub struct GeneratedArticle {
     pub model: String,
 }
 
+/// USD prices per token, passed through from OpenRouter as strings.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AiModelPricing {
+    pub prompt: String,
+    pub completion: String,
+}
+
+/// One entry of `GET /api/ai/models`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AiModel {
+    pub id: String,
+    pub name: String,
+    pub context_length: Option<i64>,
+    pub pricing: AiModelPricing,
+    pub is_free: bool,
+}
+
+/// `data` of `GET /api/ai/models`.
+#[derive(Debug, Serialize)]
+pub struct AiModelList {
+    pub default_model: String,
+    pub models: Vec<AiModel>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

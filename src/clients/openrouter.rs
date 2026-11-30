@@ -86,16 +86,51 @@ fn shared_client() -> &'static reqwest::Client {
     &CLIENT
 }
 
+/// An authenticated request to `{base_url}{path}` carrying pilput's
+/// attribution headers. Fails when `OPENROUTER_API_KEY` is not configured.
+fn authorized_request(
+    method: reqwest::Method,
+    path: &str,
+) -> Result<reqwest::RequestBuilder, String> {
+    let config = OpenRouterConfig::get();
+    if config.api_key.trim().is_empty() {
+        return Err("OPENROUTER_API_KEY is not configured".to_string());
+    }
+    let url = format!("{}{path}", config.base_url.trim_end_matches('/'));
+    let mut request = shared_client()
+        .request(method, url)
+        .header("Authorization", format!("Bearer {}", config.api_key));
+    if !config.http_referer.is_empty() {
+        request = request.header("HTTP-Referer", &config.http_referer);
+    }
+    if !config.title.is_empty() {
+        request = request.header("X-Title", &config.title);
+    }
+    Ok(request)
+}
+
+/// Passes a 2xx response through; otherwise an error with the status and
+/// the (truncated) upstream body.
+async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response, String> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    let truncated: String = body.chars().take(4096).collect();
+    Err(format!(
+        "OpenRouter API error: {status} {}",
+        truncated.trim()
+    ))
+}
+
 async fn call_api(
     messages: &[OpenRouterMessage],
     model: Option<&str>,
     stream: bool,
     temperature: f64,
 ) -> Result<reqwest::Response, String> {
-    let config = OpenRouterConfig::get();
-    if config.api_key.trim().is_empty() {
-        return Err("OPENROUTER_API_KEY is not configured".to_string());
-    }
+    let request = authorized_request(reqwest::Method::POST, "/chat/completions")?;
     let final_model = effective_model(model)
         .ok_or_else(|| "OPENROUTER_DEFAULT_MODEL is not configured".to_string())?;
     let temperature = if (0.0..=2.0).contains(&temperature) {
@@ -104,47 +139,41 @@ async fn call_api(
         0.7
     };
 
-    let body = serde_json::json!({
+    let request = request.json(&serde_json::json!({
         "model": final_model,
         "messages": messages,
         "stream": stream,
         "temperature": temperature,
-    });
-
-    let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-    let mut request = shared_client()
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", config.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body);
-    if !config.http_referer.is_empty() {
-        request = request.header("HTTP-Referer", &config.http_referer);
-    }
-    if !config.title.is_empty() {
-        request = request.header("X-Title", &config.title);
-    }
+    }));
 
     // A streamed answer (especially with reasoning) can legitimately run past
     // `config.timeout`, so streams only bound the wait for the response head
     // here and the gap between chunks in `decode_stream`.
+    let timeout = OpenRouterConfig::get().timeout;
     let response = if stream {
-        tokio::time::timeout(config.timeout, request.send())
+        tokio::time::timeout(timeout, request.send())
             .await
             .map_err(|_| "OpenRouter request timed out".to_string())?
     } else {
-        request.timeout(config.timeout).send().await
+        request.timeout(timeout).send().await
     }
     .map_err(|err| format!("OpenRouter request failed: {err}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        let truncated: String = body.chars().take(4096).collect();
-        return Err(format!(
-            "OpenRouter API error: {status} {}",
-            truncated.trim()
-        ));
-    }
-    Ok(response)
+    ensure_success(response).await
+}
+
+/// `GET /models`: OpenRouter's model catalogue, returned as raw JSON so the
+/// caller can map it leniently (field shapes vary between models).
+pub async fn list_models() -> Result<serde_json::Value, String> {
+    let response = authorized_request(reqwest::Method::GET, "/models")?
+        .timeout(OpenRouterConfig::get().timeout)
+        .send()
+        .await
+        .map_err(|err| format!("OpenRouter request failed: {err}"))?;
+    ensure_success(response)
+        .await?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|err| format!("failed to decode OpenRouter models: {err}"))
 }
 
 /// Non-streaming chat completion (`POST /chat/completions` with

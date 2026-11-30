@@ -1,3 +1,4 @@
+pub mod ai_models;
 pub mod article_generation;
 pub mod auth;
 pub mod bookmark;
