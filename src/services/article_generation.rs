@@ -18,9 +18,21 @@ Output rules:
 - Respond with HTML only. Do not use Markdown and do not wrap the answer in code fences.
 - Do not include <html>, <head>, <body>, <style> or <script> tags, images, or inline styles.
 - Start with the article title in a single <h1> element.
-- Write the body using only these tags: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <blockquote>, <code>, <pre>, <a href=\"...\">.
+- Write the body using only these tags: <h2>, <h3>, <p>, <ul>, <ol>, <li>, <strong>, <em>, <blockquote>, <code>, <pre>, <a href=\"...\">. The only attributes allowed are href on <a> and class=\"language-...\" on <code> inside <pre>, naming the code's language.
 - Write in the same language as the user's request.
-- Do not add any commentary before or after the article.";
+- Do not add any commentary before or after the article.
+
+Diagram rules:
+- Diagrams are optional and most articles need none. Add one only when the user asks for it or when it explains a process, interaction, structure or comparison much better than text. Use at most 2 unless the user asks for more, and none if the user asks for no diagrams.
+- Write each diagram as Mermaid source in exactly this form, with real line breaks between statements:
+<pre><code class=\"language-mermaid\">flowchart LR
+  A[\"Draft\"] --&gt; B{\"Ready?\"}
+  B --&gt;|Yes| C[\"Publish\"]</code></pre>
+- Inside the diagram, escape & as &amp;, < as &lt; and > as &gt;. Do not add any HTML tags.
+- Use only flowchart, sequenceDiagram, erDiagram, mindmap, pie or xychart-beta, with simple, valid syntax. Keep diagrams small (about 12 nodes at most) with short labels, and put flowchart labels in double quotes.
+- Do not use init directives, frontmatter, custom styles, icons, images, links or click actions in diagrams.
+- Use pie or xychart-beta only with numbers provided by the user. Never invent data.
+- Introduce each diagram in the text before it, so the article still makes sense without it.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ArticleTone {
@@ -141,9 +153,19 @@ mod tests {
         assert!(SYSTEM_PROMPT.starts_with("You are an expert blog writer for pilput"));
         assert!(SYSTEM_PROMPT.contains("\n\nOutput rules:\n- Respond with HTML only."));
         assert!(
-            SYSTEM_PROMPT.ends_with("- Do not add any commentary before or after the article.")
+            SYSTEM_PROMPT.contains("- Do not add any commentary before or after the article.\n")
         );
         assert_eq!(messages[1].role, "user");
+    }
+
+    #[test]
+    fn system_prompt_describes_the_diagram_format() {
+        // The frontend only draws code blocks with exactly this class.
+        assert!(SYSTEM_PROMPT.contains(
+            "\n<pre><code class=\"language-mermaid\">flowchart LR\n  A[\"Draft\"] --&gt; B"
+        ));
+        assert!(SYSTEM_PROMPT.contains("Diagrams are optional"));
+        assert!(SYSTEM_PROMPT.contains("Never invent data."));
     }
 
     #[test]
