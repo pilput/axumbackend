@@ -1,11 +1,11 @@
 //! Cross-cutting HTTP layers shared by every route.
 
-use crate::config::HttpConfig;
+use crate::config::{FrontendConfig, HttpConfig};
 use crate::http::auth::AuthUser;
 use crate::http::error::AppError;
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -150,6 +150,68 @@ pub fn cors(http_config: &HttpConfig) -> CorsLayer {
         .allow_origin(allow_origin)
         .allow_methods(CORS_METHODS)
         .allow_headers(AllowHeaders::mirror_request())
+}
+
+/// Cookie-based browser session routes (`handlers::auth::web`).
+const WEB_AUTH_PREFIX: &str = "/api/auth/web/";
+
+/// `scheme://host[:port]` of `url` as browsers send it in `Origin`.
+fn origin_of(url: &str) -> Option<HeaderValue> {
+    let origin = reqwest::Url::parse(url).ok()?.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    HeaderValue::from_str(&origin.ascii_serialization()).ok()
+}
+
+/// The origin of `FRONTEND_URL`, the only one that may use the web session
+/// routes. `None` when it is unset or invalid, which disables them.
+pub fn frontend_origin() -> Option<HeaderValue> {
+    let url = &FrontendConfig::try_get()?.url;
+    let origin = origin_of(url);
+    if origin.is_none() {
+        tracing::warn!(%url, "FRONTEND_URL is not a valid URL, web login is disabled");
+    }
+    origin
+}
+
+/// Lets the frontend, and only it, send and receive cookies on the web session
+/// routes. It wraps [`cors`], which stays credential-free everywhere else
+/// (and may be `*`, which browsers reject for credentialed requests).
+pub async fn web_auth_cors(
+    State(allowed): State<Option<HeaderValue>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !request.uri().path().starts_with(WEB_AUTH_PREFIX) {
+        return next.run(request).await;
+    }
+    let allowed = allowed.filter(|origin| request.headers().get(header::ORIGIN) == Some(origin));
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.append(header::VARY, HeaderValue::from_static("origin"));
+    if let Some(origin) = allowed {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+            HeaderValue::from_static("true"),
+        );
+    }
+    response
+}
+
+/// CSRF guard of the web session routes. `SameSite` alone does not stop other
+/// pilput.net subdomains (they are same-site), so the `Origin` must match
+/// exactly. Browsers always send it on POST; a missing one is rejected.
+pub async fn require_web_origin(
+    State(allowed): State<Option<HeaderValue>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match (&allowed, request.headers().get(header::ORIGIN)) {
+        (Some(allowed), Some(origin)) if allowed == origin => next.run(request).await,
+        _ => AppError::Forbidden("Origin not allowed".to_string()).into_response(),
+    }
 }
 
 /// Path prefixes whose echobackend group carries `Auth()`. Echo v5's
@@ -317,6 +379,65 @@ mod tests {
                 .get("access-control-allow-credentials")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn origin_of_normalizes_urls() {
+        let origin = |url| origin_of(url).map(|o| o.to_str().unwrap().to_string());
+        assert_eq!(
+            origin("https://Pilput.net:443/path?x=1").as_deref(),
+            Some("https://pilput.net")
+        );
+        assert_eq!(
+            origin("http://localhost:3000/").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(origin("pilput.net"), None);
+        assert_eq!(origin("data:text/plain,x"), None);
+    }
+
+    #[tokio::test]
+    async fn credentials_only_for_the_frontend_on_web_auth_routes() {
+        let allowed = Some(HeaderValue::from_static("https://pilput.net"));
+        let preflight = |path: &str, origin: &str| {
+            let cfg = HttpConfig {
+                trust_proxy: false,
+                allow_origins: vec!["*".to_string()],
+                request_timeout: Duration::from_secs(30),
+            };
+            let app = Router::new()
+                .fallback(|| async { "ok" })
+                .layer(cors(&cfg))
+                .layer(middleware::from_fn_with_state(
+                    allowed.clone(),
+                    web_auth_cors,
+                ));
+            let req = axum::http::Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .header("origin", origin)
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "content-type")
+                .body(Body::empty())
+                .unwrap();
+            send(app, req)
+        };
+
+        let res = preflight("/api/auth/web/login", "https://pilput.net").await;
+        let headers = res.headers();
+        assert_eq!(headers["access-control-allow-origin"], "https://pilput.net");
+        assert_eq!(headers["access-control-allow-credentials"], "true");
+        assert_eq!(headers["access-control-allow-headers"], "content-type");
+
+        for (path, origin) in [
+            ("/api/auth/web/login", "https://storage.pilput.net"),
+            ("/api/auth/login", "https://pilput.net"),
+        ] {
+            let res = preflight(path, origin).await;
+            let headers = res.headers();
+            assert_eq!(headers["access-control-allow-origin"], "*");
+            assert!(headers.get("access-control-allow-credentials").is_none());
+        }
     }
 
     #[tokio::test]

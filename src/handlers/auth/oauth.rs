@@ -1,14 +1,9 @@
-use super::internal_auth_error;
 use crate::config::FrontendConfig;
-use crate::dto::auth::{GithubCallbackQuery, OAuthExchangeRequest};
+use crate::dto::auth::GithubCallbackQuery;
 use crate::http::client_ip::RequestClient;
-use crate::http::error::AppError;
-use crate::http::extract::VBind;
-use crate::http::response::ApiResponse;
 use crate::infra::database::DbPool;
-use crate::services::{self, auth::AuthError};
+use crate::services;
 use axum::{
-    Json,
     extract::{Query, State},
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Redirect, Response},
@@ -38,13 +33,13 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let prefix = format!("{name}=");
     headers
-        .get(axum::http::header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
         .map(str::trim)
         .find_map(|part| part.strip_prefix(&prefix).map(str::to_string))
 }
@@ -200,23 +195,4 @@ pub async fn github_oauth_callback(
         append_query_param(callback_url, "code", &exchange_code),
         Some(clear_cookie),
     )
-}
-
-/// `POST /api/auth/oauth/exchange` — mirrors echobackend's `ExchangeOAuthCode`.
-pub async fn exchange_oauth_code(
-    VBind(req): VBind<OAuthExchangeRequest>,
-) -> Result<Json<ApiResponse<services::auth::AuthTokenResponse>>, AppError> {
-    let response = services::auth::exchange_oauth_code(&req.code)
-        .await
-        .map_err(|err| match err {
-            AuthError::InvalidToken => {
-                AppError::Unauthorized("Invalid or expired OAuth code".to_string())
-            }
-            other => internal_auth_error("Failed to exchange OAuth code", other),
-        })?;
-
-    Ok(Json(ApiResponse::success_with_message(
-        "OAuth code exchanged successfully",
-        response,
-    )))
 }

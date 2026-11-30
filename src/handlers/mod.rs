@@ -71,6 +71,11 @@ pub fn create_router(limiter: Option<rate_limit::TokenBucketLimiter>) -> Router<
         .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
         .layer(middleware::from_fn(mw::security_headers))
         .layer(mw::cors(http_config))
+        // Outside CORS: adds credentials for the frontend on /api/auth/web/*.
+        .layer(middleware::from_fn_with_state(
+            mw::frontend_origin(),
+            mw::web_auth_cors,
+        ))
         // tower-http logs at DEBUG by default, which the default `info` filter
         // hides; log one INFO line per request (method, uri, status, latency).
         .layer(

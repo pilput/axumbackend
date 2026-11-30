@@ -9,6 +9,14 @@ pub struct UserBrief {
     pub username: Option<String>,
 }
 
+/// `/api/auth/web/*` session payload. Deliberately has no refresh token: web
+/// clients get it only as an `HttpOnly` cookie.
+#[derive(Serialize)]
+pub struct WebSessionResponse {
+    pub access_token: String,
+    pub user: UserBrief,
+}
+
 /// `POST /api/auth/check-username` payload.
 #[derive(Debug, Serialize)]
 pub struct CheckUsernameResponse {

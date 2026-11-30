@@ -375,6 +375,23 @@ pub(super) async fn issue_rotated_token(
     })
 }
 
+/// [`logout`] for web sessions, where the refresh token itself (from its
+/// `HttpOnly` cookie) is the credential. Unknown tokens are a no-op.
+pub async fn logout_by_refresh_token(
+    db: &DatabaseConnection,
+    refresh_token: &str,
+    client: ClientInfo,
+) -> Result<(), AuthError> {
+    let session = sessions::Entity::find()
+        .filter(sessions::Column::RefreshToken.eq(token_hash(refresh_token)))
+        .one(db)
+        .await?;
+    match session {
+        Some(session) => logout(db, session.user_id, refresh_token, client).await,
+        None => Ok(()),
+    }
+}
+
 /// Ends the whole rotation chain the token belongs to, not just the token
 /// itself, so any sibling minted during a grace window dies with it
 /// (ASVS 7.4.1). Unknown tokens are a no-op: logging out is idempotent.

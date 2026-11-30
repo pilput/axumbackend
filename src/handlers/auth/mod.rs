@@ -1,5 +1,6 @@
 mod oauth;
 mod sessions;
+mod web;
 
 use crate::dto::auth::{
     ActivityLogQuery, ChangePasswordRequest, CheckUsernameRequest, ConfirmAccountDeletionRequest,
@@ -11,6 +12,7 @@ use crate::http::auth::{AuthUser, require_auth};
 use crate::http::client_ip::RequestClient;
 use crate::http::error::AppError;
 use crate::http::extract::{VBind, VQuery};
+use crate::http::middleware::{frontend_origin, require_web_origin};
 use crate::http::rate_limit::{RateLimiter, rate_limit};
 use crate::http::response::ApiResponse;
 use crate::infra::database::DbPool;
@@ -21,11 +23,11 @@ use crate::state::AppState;
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode},
     middleware,
     routing::{get, post},
 };
-use oauth::{exchange_oauth_code, github_oauth_callback, github_oauth_redirect};
+use oauth::{github_oauth_callback, github_oauth_redirect};
 use sessions::{revoke_all_sessions, revoke_user_sessions};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +43,27 @@ pub(super) fn internal_auth_error(message: &'static str, err: AuthError) -> AppE
         AuthError::OAuth(err) => AppError::internal(message, err),
         AuthError::Email(err) => AppError::internal(message, err),
         other => AppError::internal(message, format!("{other:?}")),
+    }
+}
+
+/// Shared by the JSON and web (cookie) login endpoints.
+fn login_error(err: AuthError) -> AppError {
+    match err {
+        AuthError::InvalidCredentials => {
+            AppError::Unauthorized("Invalid identifier or password".to_string())
+        }
+        other => internal_auth_error("Login failed", other),
+    }
+}
+
+/// Shared by the JSON and web (cookie) refresh endpoints.
+fn refresh_error(err: AuthError) -> AppError {
+    match err {
+        AuthError::InvalidToken => {
+            AppError::Unauthorized("Invalid or expired refresh token".to_string())
+        }
+        AuthError::TokenExpired => AppError::Unauthorized("Refresh token has expired".to_string()),
+        other => internal_auth_error("Failed to refresh token", other),
     }
 }
 
@@ -88,12 +111,7 @@ pub async fn login(
 ) -> Result<Json<ApiResponse<services::auth::AuthTokenResponse>>, AppError> {
     let response = services::auth::login(&pool, &req.identifier, &req.password, client)
         .await
-        .map_err(|err| match err {
-            AuthError::InvalidCredentials => {
-                AppError::Unauthorized("Invalid identifier or password".to_string())
-            }
-            other => internal_auth_error("Login failed", other),
-        })?;
+        .map_err(login_error)?;
 
     Ok(Json(ApiResponse::success_with_message(
         "Login successful",
@@ -146,15 +164,7 @@ pub async fn refresh_token(
 ) -> Result<Json<ApiResponse<services::auth::AuthTokenResponse>>, AppError> {
     let response = services::auth::refresh_token(&pool, &req.refresh_token, client)
         .await
-        .map_err(|err| match err {
-            AuthError::InvalidToken => {
-                AppError::Unauthorized("Invalid or expired refresh token".to_string())
-            }
-            AuthError::TokenExpired => {
-                AppError::Unauthorized("Refresh token has expired".to_string())
-            }
-            other => internal_auth_error("Failed to refresh token", other),
-        })?;
+        .map_err(refresh_error)?;
 
     Ok(Json(ApiResponse::success_with_message(
         "Token refreshed successfully",
@@ -383,6 +393,12 @@ pub async fn confirm_account_deletion(
 }
 
 pub fn routes() -> Router<AppState> {
+    routes_for(frontend_origin())
+}
+
+/// `web_origin` is the only origin allowed to call `/api/auth/web/*`; `None`
+/// turns those routes off (403).
+fn routes_for(web_origin: Option<HeaderValue>) -> Router<AppState> {
     // Fixed-window auth rate limits per IP, mirroring the documented
     // echobackend limits (`docs/api/auth.md`). Shared through Redis under the
     // same names as echobackend when it is configured.
@@ -408,7 +424,38 @@ pub fn routes() -> Router<AppState> {
     let account_delete_confirm_limiter =
         RateLimiter::new(5, Duration::from_secs(5 * 60), trust_proxy)
             .shared("auth:account-delete-confirm");
+    // Browser sessions. They share the JSON endpoints' budgets, so using both
+    // does not double the allowed attempts. The origin check is the outer
+    // layer: a cross-site request never consumes the visitor's budget.
+    let web_routes = Router::new()
+        .route(
+            "/api/auth/web/login",
+            post(web::login).route_layer(middleware::from_fn_with_state(
+                login_limiter.clone(),
+                rate_limit,
+            )),
+        )
+        .route(
+            "/api/auth/web/refresh",
+            post(web::refresh).route_layer(middleware::from_fn_with_state(
+                refresh_limiter.clone(),
+                rate_limit,
+            )),
+        )
+        .route("/api/auth/web/logout", post(web::logout))
+        .route(
+            "/api/auth/web/oauth/exchange",
+            post(web::exchange_oauth_code).route_layer(middleware::from_fn_with_state(
+                oauth_exchange_limiter,
+                rate_limit,
+            )),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            web_origin,
+            require_web_origin,
+        ));
     Router::new()
+        .merge(web_routes)
         .route(
             "/api/auth/register",
             post(register)
@@ -481,13 +528,8 @@ pub fn routes() -> Router<AppState> {
             "/api/auth/oauth/github/callback",
             get(github_oauth_callback),
         )
-        .route(
-            "/api/auth/oauth/exchange",
-            post(exchange_oauth_code).route_layer(middleware::from_fn_with_state(
-                oauth_exchange_limiter,
-                rate_limit,
-            )),
-        )
+    // There is deliberately no JSON `/api/auth/oauth/exchange`: see
+    // `web::exchange_oauth_code`.
 }
 
 #[cfg(test)]
@@ -498,6 +540,8 @@ mod tests {
     use axum::http::{Method, Request};
     use std::net::SocketAddr;
     use tower::ServiceExt;
+
+    const WEB_ORIGIN: &str = "https://pilput.net";
 
     struct FakeMailer {
         configured: bool,
@@ -518,7 +562,7 @@ mod tests {
     /// Auth routes over a disconnected database (SeaORM panics on any query),
     /// so these tests cover only what happens before the database.
     fn app(email_configured: bool) -> Router {
-        routes().with_state(AppState {
+        routes_for(Some(HeaderValue::from_static(WEB_ORIGIN))).with_state(AppState {
             db: DbPool::default(),
             mailer: Arc::new(FakeMailer {
                 configured: email_configured,
@@ -557,6 +601,91 @@ mod tests {
             .await
             .unwrap();
         (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    fn web_request(uri: &str, origin: Option<&'static str>) -> Request<Body> {
+        let mut req = request(Method::POST, uri, false, "{}");
+        if let Some(origin) = origin {
+            req.headers_mut()
+                .insert("origin", HeaderValue::from_static(origin));
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn web_auth_rejects_other_or_missing_origins() {
+        let app = app(true);
+        for uri in [
+            "/api/auth/web/login",
+            "/api/auth/web/refresh",
+            "/api/auth/web/logout",
+            "/api/auth/web/oauth/exchange",
+        ] {
+            for origin in [
+                None,
+                Some("null"),
+                Some("http://pilput.net"),
+                Some("https://storage.pilput.net"),
+                Some("https://pilput.net.evil.com"),
+            ] {
+                let (status, _) = send(app.clone(), web_request(uri, origin)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri} {origin:?}");
+            }
+        }
+        // None of the rejected logins used up the budget of 5: the request
+        // still reaches body validation.
+        let (status, _) = send(app, web_request("/api/auth/web/login", Some(WEB_ORIGIN))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[tokio::test]
+    async fn web_refresh_ignores_a_token_in_the_body() {
+        let mut req = web_request("/api/auth/web/refresh", Some(WEB_ORIGIN));
+        *req.body_mut() = Body::from(r#"{"refresh_token":"pl_body"}"#);
+        // A lookup would panic on the disconnected database.
+        let (status, body) = send(app(true), req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body["message"], "Invalid or expired refresh token");
+    }
+
+    #[tokio::test]
+    async fn json_refresh_ignores_the_web_cookie() {
+        let mut req = web_request("/api/auth/refresh", Some(WEB_ORIGIN));
+        req.headers_mut().insert(
+            "cookie",
+            HeaderValue::from_static("__Host-refresh_token=pl_cookie"),
+        );
+        let (status, body) = send(app(true), req).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(body["errors"][0]["field"], "RefreshToken");
+    }
+
+    #[tokio::test]
+    async fn web_logout_clears_the_cookie() {
+        let res = app(true)
+            .oneshot(web_request("/api/auth/web/logout", Some(WEB_ORIGIN)))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let cookie = res.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("Max-Age=0"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+    }
+
+    /// A GitHub code must not be redeemable for a refresh token in a body.
+    #[tokio::test]
+    async fn json_oauth_exchange_route_is_removed() {
+        let (status, _) = send(
+            app(true),
+            request(
+                Method::POST,
+                "/api/auth/oauth/exchange",
+                false,
+                r#"{"code":"oc_x"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// The immediate deletion endpoint is gone, so the email confirmation

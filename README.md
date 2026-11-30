@@ -49,7 +49,8 @@ All routes are under `/api` unless noted. Responses use the `{ success, message,
 |------|-----------|
 | Health | `GET /`, `GET /health` |
 | Auth | `POST /auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/auth/forgot-password`, `/auth/reset-password`, `/auth/check-username`; `GET/PUT /auth/profile`; `PATCH /auth/password`; `POST /auth/account/delete-request`, `/auth/account/delete-confirm`; `POST /auth/sessions/revoke-all`; `DELETE /auth/sessions/{user_id}` (Admin); `GET /auth/activity-logs[/recent\|/failed-logins]` |
-| GitHub OAuth | `GET /auth/oauth/github`, `GET /auth/oauth/github/callback`, `POST /auth/oauth/exchange` |
+| Web sessions | `POST /auth/web/login`, `/auth/web/refresh`, `/auth/web/logout`, `/auth/web/oauth/exchange` (see below) |
+| GitHub OAuth | `GET /auth/oauth/github`, `GET /auth/oauth/github/callback` (web only) |
 | Posts | `GET/POST /posts`; `GET/PUT/DELETE /posts/{id}`; `GET /posts/random`, `/trending`, `/sitemap`, `/me`, `/feed/for-you`, `/tag/{tag}`, `/username/{username}`, `/u/{username}/{slug}`; `GET/PUT/DELETE /posts/me/{id}`; `POST /posts/image`; stats: `/posts/stats`, `/stats/engagement`, `/me/analytics[/likes-by-month]` |
 | Post engagement | `POST/DELETE /posts/{id}/like`, `GET /posts/{id}/likes\|like-stats\|liked`; `POST /posts/{id}/view`, `GET /posts/{id}/views\|view-stats\|viewed` |
 | Moderation | `POST /posts/{id}/reports`, `GET /posts/reports`, `POST/GET /posts/{id}/moderation` |
@@ -65,6 +66,15 @@ All routes are under `/api` unless noted. Responses use the `{ success, message,
 | Exchange rates | `GET /exchange-rates` |
 
 The routers in `src/handlers/` are the source of truth for the exact list.
+
+### Web and Native Sessions
+
+Both use the same session table, rotation and reuse detection. Only the refresh token's transport differs:
+
+- **Web** (`/api/auth/web/*`): an `HttpOnly; SameSite=Strict` host-only cookie (`__Host-refresh_token`), never in a body. Requests need `credentials: "include"`, and their `Origin` must equal the origin of `FRONTEND_URL` (403 otherwise). CORS credentials are enabled only for that origin on these routes, so `FRONTEND_URL` must be set in production. With an `http://` `FRONTEND_URL` (local development) the cookie is a plain `refresh_token` without `Secure`.
+- **Native** (`/api/auth/login`, `/refresh`, `/logout`): the refresh token in the JSON body. These routes never read the cookie.
+
+GitHub login codes can only be redeemed at `/api/auth/web/oauth/exchange`. There is no JSON exchange: the code is visible to scripts on the frontend, so it must not buy a readable refresh token. A native GitHub login needs its own flow (PKCE, with the client type bound to the code).
 
 ### Password Reset and Account Deletion Email
 
