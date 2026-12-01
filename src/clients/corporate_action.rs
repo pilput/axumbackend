@@ -1,7 +1,7 @@
 //! IDX corporate-actions client (Indonesia Stock Exchange via RapidAPI).
 //!
-//! Ports the HTTP half of echobackend's `corporateActionService`: the dividend
-//! and RUPS calendar endpoints and their response envelopes. Mapping the items
+//! Ports the HTTP half of echobackend's `corporateActionService`: the dividend,
+//! RUPS and right issue calendar endpoints and their response envelopes. Mapping the items
 //! into corporate actions and persisting them stays in
 //! `services::corporate_action`.
 
@@ -53,6 +53,19 @@ struct RupsEnvelopeInner {
     rups: Vec<RapidApiRupsItem>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RightIssueEnvelope {
+    data: RightIssueEnvelopeData,
+}
+#[derive(Debug, Deserialize)]
+struct RightIssueEnvelopeData {
+    data: RightIssueEnvelopeInner,
+}
+#[derive(Debug, Deserialize)]
+struct RightIssueEnvelopeInner {
+    rightissue: Vec<RapidApiRightIssueItem>,
+}
+
 /// Go `encoding/json` into a `string`: a missing key or `null` leaves "".
 fn go_string<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
@@ -94,6 +107,28 @@ pub struct RapidApiRupsItem {
     pub rups_venue: String,
 }
 
+/// One row of `/api/calendar/right-issue`. Unlike dividends, the price is a
+/// JSON number.
+#[derive(Debug, Deserialize)]
+pub struct RapidApiRightIssueItem {
+    #[serde(default, deserialize_with = "go_string")]
+    pub company_symbol: String,
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_cumdate: String,
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_exdate: String,
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_recdate: String,
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_trading_start: String,
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_trading_end: String,
+    /// Existing : new shares, e.g. `"655 : 104"`.
+    #[serde(default, deserialize_with = "go_string")]
+    pub rightissue_ratio: String,
+    pub rightissue_price: Option<f64>,
+}
+
 /// Fetches the dividend calendar for `[from, to]`.
 pub async fn fetch_dividends(
     api_key: &str,
@@ -116,6 +151,19 @@ pub async fn fetch_rups(
     let envelope: RupsEnvelope = serde_json::from_slice(body.as_slice())
         .map_err(|err| format!("decode rups response: {err}"))?;
     Ok(envelope.data.data.rups)
+}
+
+/// Fetches the right issue calendar. The API currently ignores `from`/`to` and
+/// returns its whole list, so rows may fall outside the requested range.
+pub async fn fetch_right_issues(
+    api_key: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Vec<RapidApiRightIssueItem>, String> {
+    let body = do_request(api_key, "/api/calendar/right-issue", from, to).await?;
+    let envelope: RightIssueEnvelope = serde_json::from_slice(body.as_slice())
+        .map_err(|err| format!("decode right issue response: {err}"))?;
+    Ok(envelope.data.data.rightissue)
 }
 
 async fn do_request(
@@ -177,5 +225,17 @@ mod tests {
 
         let rups: RapidApiRupsItem = serde_json::from_str(r#"{"company_symbol":null}"#).unwrap();
         assert!(rups.company_symbol.is_empty());
+    }
+
+    #[test]
+    fn right_issue_envelope_decodes_numeric_price() {
+        let envelope: RightIssueEnvelope = serde_json::from_str(
+            r#"{"success":true,"data":{"data":{"rightissue":[{"company_symbol":"BMAS","rightissue_price":350,"rightissue_ratio":"655 : 104"},{"company_symbol":"ULTJ","rightissue_price":null}]}}}"#,
+        )
+        .unwrap();
+        let items = envelope.data.data.rightissue;
+        assert_eq!(items[0].rightissue_price, Some(350.0));
+        assert_eq!(items[0].rightissue_ratio, "655 : 104");
+        assert_eq!(items[1].rightissue_price, None);
     }
 }

@@ -385,8 +385,8 @@ pub async fn duplicate_holdings(
     ))
 }
 
-/// `GET /api/holdings/calendar` — corporate-actions calendar (dividends + RUPS)
-/// for the authenticated user. Mirrors echobackend's `CorporateActionHandler.GetCalendar`.
+/// `GET /api/holdings/calendar` — corporate-actions calendar (dividends, RUPS
+/// and right issues) for the authenticated user. Mirrors echobackend's `CorporateActionHandler.GetCalendar`.
 pub async fn get_calendar(
     State(pool): State<DbPool>,
     _auth_user: AuthUser,
