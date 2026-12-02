@@ -3,14 +3,17 @@
 ## Commands
 
 ```bash
-cargo check              # fast type-check
-cargo test                # run tests
-cargo clippy              # lint
-cargo fmt                 # format
-cargo run                 # dev server (requires running PostgreSQL + .env)
+cargo check                                        # fast type-check
+cargo fmt --all -- --check                         # CI format gate
+cargo clippy --all-targets --locked -- -D warnings # CI lint gate: warnings fail the build
+cargo test --locked                                # CI test gate
+cargo test <name_substring>                        # single test
+cargo run                                          # dev server (needs PostgreSQL + .env)
 ```
 
-Recommended order: `cargo fmt && cargo clippy && cargo test`
+Run them in this order: `cargo fmt && cargo clippy --all-targets -- -D warnings && cargo test` (CI `check` job; Docker build only runs if it passes). Tests are unit tests in `src/` plus `tests/entity_relations.rs` (SQL-string checks via the `axumbackend` lib crate). None need a database, Redis or `.env`.
+
+The Go `echobackend` is the behavioural reference this crate ports (messages, status codes, validation envelopes, Redis keys). It is not in this workspace, so when matching its behaviour, follow the existing Rust code and doc comments that cite it.
 
 ## Setup
 
@@ -46,7 +49,7 @@ src/
 - `src/http/response.rs` — `ApiResponse<T>` wrapper: `{ success, message, data, error, meta }`. Use `ApiResponse::message(msg)` for payload-less success (no `data` key), `ApiResponse::error(message, error)` / `failure(message, None)` for failure envelopes.
 - `src/http/middleware.rs` — security headers (HSTS `max-age=3600; includeSubdomains` only when a trusted loopback/private/link-local peer forwards https, Echo `c.Scheme()`), CORS (echobackend defaults, no credentials; `web_auth_cors` adds them for the `FRONTEND_URL` origin on `/api/auth/web/*` only), `require_web_origin` (CSRF guard of those routes), the 404/405 envelope fallbacks (unknown paths under echobackend's `Auth()` groups run the `AuthUser` check first), the 408 envelope request timeout and the panic handler (`CatchPanicLayer`, 500 "Internal server error"); routing itself stays in `handlers/mod.rs`.
 - `src/http/error.rs` — `AppError` enum implementing `IntoResponse`; all errors flow through this. Rendering follows echobackend `pkg/response`: 401 `error` is always "Unauthorized access", 403 "Access forbidden", 500s never carry `error`. `AppError::context(msg)` reproduces echobackend's `respondError(c, msg, err)` (handler message, domain detail kept as `error`). `AppError::payload_too_large()` is the global 413 envelope, `AppError::status_text(status)` echobackend's `HTTPStatus` for a plain 4xx.
-- `src/http/rate_limit.rs` — `TokenBucketLimiter` (global `HTTP_RATE_LIMIT_RPS`, per client IP, burst 2x, inside CORS) and fixed-window per-route `RateLimiter`s; limiters built with `.shared(name)` (the auth routes) count in Redis when it is available and per client only.
+- `src/http/rate_limit.rs` — `TokenBucketLimiter` (global `HTTP_RATE_LIMIT_RPS`, per client IP, burst 2x, inside CORS) and fixed-window per-route `RateLimiter`s; limiters built with `.shared(name)` (auth, posts create/report/view, AI article) count in Redis when it is available and per client only.
 - `src/infra/cache.rs` — Optional, fail-open Redis/Valkey client (`cache::get()` returns `None` when `REDIS_URL` is empty or unreachable). Every caller must keep an in-memory/DB fallback. Keys are `<CACHE_KEY_PREFIX>:<parts>` and match echobackend's layout, so keep key names and cached JSON shapes compatible.
 - `src/infra/realtime.rs` — SSE fan-out hub; relays through Redis pub/sub (`<prefix>:realtime:<topic>`) when the cache is enabled.
 
@@ -62,7 +65,9 @@ src/
 
 ## Docker
 
-Multi-stage Alpine (musl) build using `cargo-chef` for dependency caching (`rust:1-alpine` → `alpine:latest`). Rust tracks the latest stable 1.x. Dependencies build in a cached layer; source changes don't invalidate dependency cache. Production image runs as non-root user with healthcheck on `/health` (curl). Pushes to `cecep31/axumbackend` on Docker Hub via CI (`.github/workflows/docker-build.yml`). Only triggers on `main` branch pushes and version tags.
+- Multi-stage Alpine (musl) build with `cargo-chef` (`rust:1-alpine` → `alpine:latest`), non-root, healthcheck on `/health` via curl. Builds use `--locked`, so commit `Cargo.lock` with dependency changes.
+- CI pins the toolchain to `1.98` in `.github/workflows/docker-build.yml` ("keep in sync with the Dockerfile"). If you need a newer Rust feature, bump that pin too.
+- The image is pushed to `cecep31/axumbackend` only on `main` pushes and `v*` tags (PRs build without pushing). `security.yml` runs Trivy (HIGH/CRITICAL, fixed only) on the repo and the image, so new vulnerable deps or a Dockerfile misconfig fail CI. Pin third-party actions by commit SHA, as trivy-action already is.
 
 ## Known Gotchas
 

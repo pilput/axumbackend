@@ -8,7 +8,7 @@ Rust backend (Axum + SeaORM + PostgreSQL) for the Pilput platform. It is a port 
 - **Blog**: posts, tags, comments, likes, bookmarks (with folders), views, follows, reports and moderation, notifications, statistics.
 - **Guilds**: communities with members, channels and messages, with realtime delivery over SSE.
 - **AI chat**: conversations and messages via OpenRouter, with SSE streaming and generated titles.
-- **AI article generation**: streams an HTML draft article (SSE) from a prompt, tone and length for the create/edit-post page; nothing is stored.
+- **AI article generation**: streams an HTML draft article (SSE, may include Mermaid diagrams as `<pre><code class="language-mermaid">`) from a prompt, tone, length, optional title and optional OpenRouter model for the create/edit-post page; nothing is stored.
 - **Holdings**: investment portfolio with analytics, corporate actions, and stock/exchange-rate quotes.
 - **Platform**: global and per-route rate limiting, optional Redis cache (fail-open), S3 uploads, SMTP/Resend email, structured logging, graceful shutdown, Docker.
 
@@ -53,7 +53,7 @@ All routes are under `/api` unless noted. Responses use the `{ success, message,
 | GitHub OAuth | `GET /auth/oauth/github`, `GET /auth/oauth/github/callback` (web only) |
 | Posts | `GET/POST /posts`; `GET/PUT/DELETE /posts/{id}`; `GET /posts/random`, `/trending`, `/sitemap`, `/me`, `/feed/for-you`, `/tag/{tag}`, `/username/{username}`, `/u/{username}/{slug}`; `GET/PUT/DELETE /posts/me/{id}`; `POST /posts/image`; stats: `/posts/stats`, `/stats/engagement`, `/me/analytics[/likes-by-month]` |
 | Post engagement | `POST/DELETE /posts/{id}/like`, `GET /posts/{id}/likes\|like-stats\|liked`; `POST /posts/{id}/view`, `GET /posts/{id}/views\|view-stats\|viewed` |
-| Moderation | `POST /posts/{id}/reports`, `GET /posts/reports`, `POST/GET /posts/{id}/moderation` |
+| Moderation | `POST/GET /posts/{id}/reports`, `GET /posts/reports`, `GET /posts/reports/stats`, `POST/GET /posts/{id}/moderation` |
 | Comments | `GET/POST /posts/{id}/comments`, `PUT/DELETE /posts/{id}/comments/{comment_id}` |
 | Tags | `GET/POST /tags`, `GET/PUT/DELETE /tags/{id}`, `GET /tags/stats\|trending\|sitemap` |
 | Users | `GET/POST /users`, `GET/PUT/DELETE /users/{id}`, `GET /users/me`, `/users/stats`, `/users/username/{username}`, `POST /users/me/image`, `POST /users/{id}/restore`; follows: `POST /users/follow`, `DELETE /users/{id}/follow`, `GET /users/{id}/followers\|following\|follow-stats\|follow-status\|mutual-follows` |
@@ -61,7 +61,7 @@ All routes are under `/api` unless noted. Responses use the `{ success, message,
 | Notifications | `GET /notifications`, `GET /notifications/unread-count`, `PATCH /notifications/read-all`, `PATCH /notifications/{id}/read` |
 | Guilds | `GET/POST /guilds`, `GET /guilds/me`, `GET/PATCH/DELETE /guilds/{slug}`, `GET /guilds/{slug}/members`, `POST /guilds/{slug}/join`, `DELETE /guilds/{slug}/leave`, channels and messages under `/guilds/{slug}/channels/...` (plus an SSE stream) |
 | AI chat | `GET/POST /chat/conversations`, `POST /chat/conversations/stream`, `GET/PUT/DELETE /chat/conversations/{id}`, `GET/POST /chat/conversations/{id}/messages`, `POST .../messages/stream`, `GET/DELETE /chat/messages/{id}` |
-| AI article | `POST /ai/generate-article` (SSE; super admins only, 20/hour; 503 when OpenRouter is not configured) |
+| AI article | `POST /ai/generate-article` (SSE; 20/hour), `GET /ai/models` (text models, cached 1 hour, plus the default). Both are super admin only and answer 503 when OpenRouter is not configured |
 | Holdings | `GET/POST /holdings`, `GET/PUT/DELETE /holdings/{id}`, `GET /holdings/summary\|trends\|compare\|monthly\|calendar`, `POST /holdings/duplicate\|sync`, `GET /holding-types` |
 | Exchange rates | `GET /exchange-rates` |
 
@@ -104,7 +104,7 @@ cargo build
 # Run
 cargo run
 
-# Test
+# Test (no database or Redis needed)
 cargo test
 
 # Format
@@ -113,6 +113,8 @@ cargo fmt
 # Lint
 cargo clippy
 ```
+
+CI (`.github/workflows/docker-build.yml`) runs `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked` on Rust 1.98 before building the image, so clippy warnings fail the build.
 
 ## Docker
 
