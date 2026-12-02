@@ -44,7 +44,10 @@ FROM alpine:latest AS production
 # - ca-certificates: for HTTPS requests (reqwest)
 # - curl: for the healthcheck
 # libpq is not needed since SeaORM uses rustls (pure Rust)
-RUN apk add --no-cache ca-certificates curl
+# `apk upgrade` pulls security fixes for base packages (busybox, openssl, ...)
+# that land in the repo before a new alpine image is published.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates curl
 
 # Create a non-root user for security
 RUN addgroup -g 1000 app && adduser -u 1000 -G app -s /bin/sh -D -h /home/app app
