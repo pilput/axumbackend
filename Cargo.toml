@@ -35,6 +35,8 @@ webp = { version = "0.3.1", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+# In-memory `MockDatabase` for service-level tests (no extra crates).
+sea-orm = { version = "2.0", features = ["mock"] }
 
 [profile.release]
 lto = "thin"

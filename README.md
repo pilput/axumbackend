@@ -54,7 +54,7 @@ All routes are under `/api` unless noted. Responses use the `{ success, message,
 | Posts | `GET/POST /posts`; `GET/PUT/DELETE /posts/{id}`; `GET /posts/random`, `/trending`, `/sitemap`, `/me`, `/feed/for-you`, `/tag/{tag}`, `/username/{username}`, `/u/{username}/{slug}`; `GET/PUT/DELETE /posts/me/{id}`; `POST /posts/image`; stats: `/posts/stats`, `/stats/engagement`, `/me/analytics[/likes-by-month]` |
 | Post engagement | `POST/DELETE /posts/{id}/like`, `GET /posts/{id}/likes\|like-stats\|liked`; `POST /posts/{id}/view`, `GET /posts/{id}/views\|view-stats\|viewed` |
 | Moderation | `POST/GET /posts/{id}/reports`, `GET /posts/reports`, `GET /posts/reports/stats`, `POST/GET /posts/{id}/moderation` |
-| Comments | `GET/POST /posts/{id}/comments`, `PUT/DELETE /posts/{id}/comments/{comment_id}` |
+| Comments | `GET/POST /posts/{id}/comments` (public: `visible` only), `PUT/DELETE /posts/{id}/comments/{comment_id}` (delete: author, post owner or admin), `PATCH /posts/{id}/comments/{comment_id}/status` (post owner or admin: `visible\|hidden\|spam`); dashboard: `GET /posts/me/comments` (`post_id`, `status`, `search`, `limit`, `offset`), `GET /posts/me/comments/counts` |
 | Tags | `GET/POST /tags`, `GET/PUT/DELETE /tags/{id}`, `GET /tags/stats\|trending\|sitemap` |
 | Users | `GET/POST /users`, `GET/PUT/DELETE /users/{id}`, `GET /users/me`, `/users/stats`, `/users/username/{username}`, `POST /users/me/image`, `POST /users/{id}/restore`; follows: `POST /users/follow`, `DELETE /users/{id}/follow`, `GET /users/{id}/followers\|following\|follow-stats\|follow-status\|mutual-follows` |
 | Bookmarks | `GET /bookmarks`, `POST/PATCH /bookmarks/{id}`, `PATCH /bookmarks/{id}/move`, `GET/POST /bookmarks/folders`, `PATCH/DELETE /bookmarks/folders/{folder_id}` |

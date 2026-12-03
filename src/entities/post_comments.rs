@@ -12,6 +12,13 @@ pub struct Model {
     pub post_id: Uuid,
     pub parent_comment_id: Option<Uuid>,
     pub created_by: Uuid,
+    /// Moderation state: `visible` (default), `hidden` or `spam`
+    /// (`crate::services::comment::CommentStatus`). Only `visible` comments
+    /// are served by the public endpoints. The column and `moderated_*` are
+    /// created by echobackend's migrations (PIL-38), not in this repo.
+    pub status: String,
+    pub moderated_at: Option<DateTimeWithTimeZone>,
+    pub moderated_by: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

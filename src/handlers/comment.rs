@@ -1,18 +1,23 @@
-use crate::dto::comment::{CommentPostPath, CommentRequest};
+use crate::dto::comment::{
+    CommentPostPath, CommentRequest, CommentStatusRequest, MyPostCommentsQuery,
+};
 use crate::dto::validation::parse_canonical_uuid;
 use crate::http::auth::{AuthUser, is_super_admin};
 use crate::http::error::AppError;
-use crate::http::extract::{VBind, VPath, bind_message, raw_path_param};
+use crate::http::extract::{VBind, VPath, VQuery, bind_message, raw_path_param};
 use crate::http::response::ApiResponse;
 use crate::infra::database::DbPool;
-use crate::models::comment::CommentResponse;
-use crate::services::{self, comment::CommentError};
+use crate::models::comment::{CommentResponse, CommentStatusCounts, ManagedCommentResponse};
+use crate::services::{
+    self,
+    comment::{CommentError, OwnerCommentFilter},
+};
 use crate::state::AppState;
 use axum::{
     Json, Router,
     extract::{FromRequestParts, State},
     http::{StatusCode, request::Parts},
-    routing::{get, put},
+    routing::{get, patch, put},
 };
 use uuid::Uuid;
 
@@ -156,8 +161,95 @@ pub async fn delete_comment(
     Ok(Json(ApiResponse::message("Comment deleted successfully")))
 }
 
+/// Post owner (or super admin) hides, marks as spam or restores a comment on
+/// their post. The comment author alone cannot (403).
+pub async fn update_comment_status(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    ids: CommentIdsParam,
+    body: Result<VBind<CommentStatusRequest>, AppError>,
+) -> Result<Json<ApiResponse<ManagedCommentResponse>>, AppError> {
+    let VBind(req) = body.map_err(bind_message(BIND_MESSAGE))?;
+    let is_admin = is_super_admin(&pool, auth_user.id).await;
+    let comment = services::comment::set_comment_status(
+        &pool,
+        ids.post_id,
+        ids.comment_id,
+        req.status(),
+        auth_user.id,
+        is_admin,
+    )
+    .await
+    .map_err(comment_err("Failed to update comment status"))?;
+
+    Ok(Json(ApiResponse::success_with_message(
+        "Comment status updated successfully",
+        comment,
+    )))
+}
+
+/// Dashboard: comments on every post of the caller, every status unless
+/// `?status=` filters, newest first, paginated (`meta`).
+pub async fn get_comments_on_my_posts(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    VQuery(query): VQuery<MyPostCommentsQuery>,
+) -> Result<Json<ApiResponse<Vec<ManagedCommentResponse>>>, AppError> {
+    let (limit, offset) = query.resolve();
+    let filter = OwnerCommentFilter {
+        post_id: query.post_id(),
+        status: query.status(),
+        search: query.search(),
+    };
+    let (comments, total) = services::comment::list_comments_on_owner_posts(
+        &pool,
+        auth_user.id,
+        filter,
+        offset as u64,
+        limit as u64,
+    )
+    .await
+    .map_err(comment_err("Comments fetched failed"))?;
+
+    Ok(Json(ApiResponse::with_meta_message(
+        "Comments fetched successfully",
+        comments,
+        total as i64,
+        limit,
+        offset,
+    )))
+}
+
+/// Dashboard badges / filter tabs: live comments on the caller's posts per
+/// status. Accepts the same `post_id` / `search` filters as the listing
+/// (`status`, `limit`, `offset` are ignored).
+pub async fn get_comment_counts_on_my_posts(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    VQuery(query): VQuery<MyPostCommentsQuery>,
+) -> Result<Json<ApiResponse<CommentStatusCounts>>, AppError> {
+    let filter = OwnerCommentFilter {
+        post_id: query.post_id(),
+        status: None,
+        search: query.search(),
+    };
+    let counts = services::comment::count_comments_on_owner_posts(&pool, auth_user.id, filter)
+        .await
+        .map_err(comment_err("Comment counts fetched failed"))?;
+
+    Ok(Json(ApiResponse::success_with_message(
+        "Comment counts fetched successfully",
+        counts,
+    )))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/posts/me/comments", get(get_comments_on_my_posts))
+        .route(
+            "/api/posts/me/comments/counts",
+            get(get_comment_counts_on_my_posts),
+        )
         .route(
             "/api/posts/{id}/comments",
             get(get_comments_by_post_id).post(create_comment),
@@ -165,6 +257,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/posts/{id}/comments/{comment_id}",
             put(update_comment).delete(delete_comment),
+        )
+        .route(
+            "/api/posts/{id}/comments/{comment_id}/status",
+            patch(update_comment_status),
         )
 }
 
