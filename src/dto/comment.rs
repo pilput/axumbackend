@@ -1,5 +1,6 @@
 use crate::dto::validation::{parse_canonical_uuid, parse_pagination, required};
-use crate::services::comment::CommentStatus;
+use crate::services::comment::{CommentListStatus, CommentStatus};
+use crate::services::comment_report::ReportReview;
 use garde::Validate;
 use serde::Deserialize;
 use uuid::Uuid;
@@ -19,16 +20,58 @@ fn comment_status<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
     }
 }
 
-/// An optional status filter: empty or `all` means no filter.
+/// An optional status filter: empty or `all` means no filter, `reported`
+/// means "has a pending report".
 fn comment_status_filter<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
     let value = value.as_ref();
-    if value.is_empty() || value == "all" || CommentStatus::parse(value).is_some() {
+    if value.is_empty() || value == "all" || CommentListStatus::parse(value).is_some() {
         Ok(())
     } else {
         Err(garde::Error::new(format!(
-            "oneof:all {}",
+            "oneof:all {} reported",
             CommentStatus::CHOICES.join(" ")
         )))
+    }
+}
+
+fn report_review<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
+    let value = value.as_ref();
+    if value.is_empty() {
+        return Err(garde::Error::new("required"));
+    }
+    if ReportReview::parse(value).is_some() {
+        Ok(())
+    } else {
+        Err(garde::Error::new(format!(
+            "oneof:{}",
+            ReportReview::CHOICES.join(" ")
+        )))
+    }
+}
+
+/// `POST /api/posts/{id}/comments/{comment_id}/reports` body, validated like
+/// echobackend's `CreatePostReportRequest`.
+#[derive(Deserialize, Validate, Default)]
+pub struct CommentReportRequest {
+    #[serde(default)]
+    #[garde(custom(crate::dto::post_report::report_reason))]
+    pub reason: String,
+    #[garde(inner(length(chars, max = 1000)))]
+    pub details: Option<String>,
+}
+
+/// `PATCH /api/posts/{id}/comments/{comment_id}/reports` body.
+#[derive(Deserialize, Validate, Default)]
+#[serde(default)]
+pub struct ResolveCommentReportsRequest {
+    #[garde(custom(report_review))]
+    pub status: String,
+}
+
+impl ResolveCommentReportsRequest {
+    /// The validated review (call after validation).
+    pub fn review(&self) -> ReportReview {
+        ReportReview::parse(&self.status).unwrap_or(ReportReview::Reviewed)
     }
 }
 
@@ -77,7 +120,8 @@ impl CommentStatusRequest {
 
 /// `GET /api/posts/me/comments` query. `limit`/`offset` are lenient like every
 /// list endpoint (default limit 20, max 100); `post_id` must be a canonical
-/// UUID and `status` one of `all|visible|hidden|spam` (422 otherwise);
+/// UUID and `status` one of `all|visible|hidden|spam|reported` (422
+/// otherwise; `reported` = has a pending report);
 /// `search` matches the comment text (`ILIKE`).
 #[derive(Deserialize, Validate, Default)]
 pub struct MyPostCommentsQuery {
@@ -103,8 +147,8 @@ impl MyPostCommentsQuery {
         self.post_id.as_deref().and_then(parse_canonical_uuid)
     }
 
-    pub fn status(&self) -> Option<CommentStatus> {
-        self.status.as_deref().and_then(CommentStatus::parse)
+    pub fn status(&self) -> Option<CommentListStatus> {
+        self.status.as_deref().and_then(CommentListStatus::parse)
     }
 
     pub fn search(&self) -> Option<&str> {
@@ -157,7 +201,13 @@ mod tests {
         assert!(failing_tags(&q).is_empty());
         assert_eq!(q.resolve(), (100, 40));
         assert!(q.post_id().is_some());
-        assert_eq!(q.status(), Some(CommentStatus::Spam));
+        assert_eq!(q.status(), Some(CommentListStatus::Is(CommentStatus::Spam)));
+        let reported = MyPostCommentsQuery {
+            status: Some("reported".into()),
+            ..Default::default()
+        };
+        assert!(failing_tags(&reported).is_empty());
+        assert_eq!(reported.status(), Some(CommentListStatus::Reported));
         assert_eq!(q.search(), Some("buy now"));
 
         let all = MyPostCommentsQuery {
@@ -192,5 +242,44 @@ mod tests {
             vec![("Text".to_string(), "max".to_string())]
         );
         assert!(failing_tags(&CommentRequest { text: "ok".into() }).is_empty());
+    }
+
+    #[test]
+    fn report_bodies_validate_like_post_reports() {
+        let missing: CommentReportRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            failing_tags(&missing),
+            vec![("Reason".to_string(), "required".to_string())]
+        );
+        let bad = CommentReportRequest {
+            reason: "boring".into(),
+            details: None,
+        };
+        assert_eq!(failing_tags(&bad)[0].1, "oneof");
+        let long = CommentReportRequest {
+            reason: "spam".into(),
+            details: Some("x".repeat(1001)),
+        };
+        assert_eq!(failing_tags(&long)[0].0, "Details");
+        let ok = CommentReportRequest {
+            reason: "harassment".into(),
+            details: Some("rude".into()),
+        };
+        assert!(failing_tags(&ok).is_empty());
+
+        let missing: ResolveCommentReportsRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(failing_tags(&missing)[0].1, "required");
+        let bad = ResolveCommentReportsRequest {
+            status: "pending".into(),
+        };
+        assert_eq!(failing_tags(&bad)[0].1, "oneof");
+        for (raw, review) in [
+            ("reviewed", ReportReview::Reviewed),
+            ("dismissed", ReportReview::Dismissed),
+        ] {
+            let req = ResolveCommentReportsRequest { status: raw.into() };
+            assert!(failing_tags(&req).is_empty());
+            assert_eq!(req.review(), review);
+        }
     }
 }

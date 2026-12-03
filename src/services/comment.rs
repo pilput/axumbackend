@@ -3,12 +3,14 @@ use crate::models::comment::{
     CommentPostSummary, CommentResponse, CommentStatusCounts, ManagedCommentResponse,
 };
 use crate::models::user::User;
+use crate::services::comment_report::{self, ReportReview};
 use crate::services::user_hydration;
 use chrono::Utc;
 use sea_orm::sea_query::{Expr, Func};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, IntoActiveModel,
-    JoinType, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Select, Set,
+    JoinType, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, RelationTrait, Select, Set,
+    TransactionTrait,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -53,6 +55,10 @@ pub enum CommentError {
     /// Text tripped the anti-spam guard (`crate::domain::antispam`); carries the
     /// user-facing reason surfaced through the 422 envelope.
     SpamRejected(String),
+    /// A user reported their own comment (400).
+    CannotReportOwnComment,
+    /// Resolving reports on a comment that has none pending (409).
+    NoPendingReports,
 }
 
 /// Runs before any database access so rejected text never costs a query.
@@ -72,7 +78,7 @@ impl From<DbErr> for CommentError {
 /// echobackend `GetPostByID` + `ensurePostInteractable`: the post, unless it
 /// is missing, hidden or written by a soft-deleted author (all reported as
 /// "post not found" so engagement endpoints do not confirm it exists).
-async fn interactable_post(
+pub(crate) async fn interactable_post(
     db: &DatabaseConnection,
     post_id: Uuid,
 ) -> Result<Option<posts::Model>, DbErr> {
@@ -232,12 +238,12 @@ fn can_delete(
 
 /// Who may hide / mark spam / restore a comment: the post owner or a super
 /// admin. The comment author cannot change its own moderation state.
-fn can_moderate(user_id: Uuid, post_owner: Uuid, is_admin: bool) -> bool {
+pub(crate) fn can_moderate(user_id: Uuid, post_owner: Uuid, is_admin: bool) -> bool {
     is_admin || post_owner == user_id
 }
 
 /// The live (not soft-deleted) comment `comment_id` on post `post_id`.
-async fn find_live_comment(
+pub(crate) async fn find_live_comment(
     db: &DatabaseConnection,
     post_id: Uuid,
     comment_id: Uuid,
@@ -273,10 +279,14 @@ pub async fn delete_comment(
         return Err(CommentError::NotOwner);
     }
 
+    // Deleting a comment settles its pending reports (`reviewed`).
+    let txn = db.begin().await?;
     let mut active = comment.into_active_model();
     active.deleted_at = Set(Some(Utc::now().into()));
     active.updated_at = Set(Some(Utc::now().into()));
-    active.update(db).await?;
+    active.update(&txn).await?;
+    comment_report::review_pending(&txn, comment_id, user_id, ReportReview::Reviewed).await?;
+    txn.commit().await?;
     Ok(())
 }
 
@@ -308,20 +318,48 @@ pub async fn set_comment_status(
     }
 
     let now = Utc::now();
+    let txn = db.begin().await?;
     let mut active = comment.into_active_model();
     active.status = Set(status.as_str().to_string());
     active.moderated_at = Set(Some(now.into()));
     active.moderated_by = Set(Some(user_id));
     active.updated_at = Set(Some(now.into()));
-    let updated = active.update(db).await?;
+    let updated = active.update(&txn).await?;
+    // Hiding or marking spam acts on the reports: pending ones become
+    // `reviewed`. Restoring (`visible`) leaves them pending.
+    if status != CommentStatus::Visible {
+        comment_report::review_pending(&txn, comment_id, user_id, ReportReview::Reviewed).await?;
+    }
+    txn.commit().await?;
 
     let users_by_id = load_comment_user_map(db, std::slice::from_ref(&updated)).await?;
     let user = users_by_id.get(&updated.created_by).cloned();
+    let mut summaries = comment_report::pending_summaries(db, &[updated.id]).await?;
+    let reports = summaries.remove(&updated.id).unwrap_or_default();
     Ok(ManagedCommentResponse::from_entity(
         updated,
         user,
         Some(post_summary(&post)),
+        reports,
     ))
+}
+
+/// The `status` filter of `GET /api/posts/me/comments`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommentListStatus {
+    /// `post_comments.status` equals this.
+    Is(CommentStatus),
+    /// Any status, with at least one `pending` report.
+    Reported,
+}
+
+impl CommentListStatus {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "reported" => Some(Self::Reported),
+            other => CommentStatus::parse(other).map(Self::Is),
+        }
+    }
 }
 
 /// Filters of `GET /api/posts/me/comments`.
@@ -329,7 +367,7 @@ pub async fn set_comment_status(
 pub struct OwnerCommentFilter<'a> {
     pub post_id: Option<Uuid>,
     /// `None` lists every status.
-    pub status: Option<CommentStatus>,
+    pub status: Option<CommentListStatus>,
     /// Case-insensitive substring of the comment text.
     pub search: Option<&'a str>,
 }
@@ -369,8 +407,14 @@ fn owner_comments_base(
     if let Some(post_id) = filter.post_id {
         query = query.filter(post_comments::Column::PostId.eq(post_id));
     }
-    if let Some(status) = filter.status {
-        query = query.filter(post_comments::Column::Status.eq(status.as_str()));
+    match filter.status {
+        Some(CommentListStatus::Is(status)) => {
+            query = query.filter(post_comments::Column::Status.eq(status.as_str()));
+        }
+        Some(CommentListStatus::Reported) => {
+            query = query.filter(comment_report::has_pending_reports());
+        }
+        None => {}
     }
     if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
         // Scoped: `PgExpr::contains` would shadow `str::contains` module-wide.
@@ -423,9 +467,14 @@ pub async fn count_comments_on_owner_posts(
         .into_model::<StatusCountRow>()
         .all(db)
         .await?;
-    Ok(CommentStatusCounts::from_rows(
-        rows.into_iter().map(|row| (row.status, row.count)),
-    ))
+    let mut counts =
+        CommentStatusCounts::from_rows(rows.into_iter().map(|row| (row.status, row.count)));
+    let reported = OwnerCommentFilter {
+        status: Some(CommentListStatus::Reported),
+        ..filter
+    };
+    counts.reported = owner_comments_base(owner_id, reported).count(db).await? as i64;
+    Ok(counts)
 }
 
 /// `GET /api/posts/me/comments`: one page of the comments on the caller's
@@ -457,13 +506,16 @@ pub async fn list_comments_on_owner_posts(
         .map(|post| (post.id, post_summary(post)))
         .collect();
     let users_by_id = load_comment_user_map(db, &comments).await?;
+    let comment_ids: Vec<Uuid> = comments.iter().map(|c| c.id).collect();
+    let mut reports = comment_report::pending_summaries(db, &comment_ids).await?;
 
     let items = comments
         .into_iter()
         .map(|comment| {
             let user = users_by_id.get(&comment.created_by).cloned();
             let post = posts_by_id.get(&comment.post_id).cloned();
-            ManagedCommentResponse::from_entity(comment, user, post)
+            let summary = reports.remove(&comment.id).unwrap_or_default();
+            ManagedCommentResponse::from_entity(comment, user, post, summary)
         })
         .collect();
     Ok((items, total))
@@ -489,7 +541,7 @@ mod tests {
     // ---- PIL-38: post owner moderation (MockDatabase, no PostgreSQL) ----
 
     use crate::entities::users;
-    use sea_orm::{DatabaseBackend, MockDatabase, Transaction, Value};
+    use sea_orm::{DatabaseBackend, MockDatabase, MockExecResult, Transaction, Value};
     use std::collections::BTreeMap;
 
     const OWNER: &str = "0190a000-0000-7000-8000-00000000000a";
@@ -541,6 +593,35 @@ mod tests {
         Vec::new()
     }
 
+    /// An `UPDATE ... comment_reports` result touching `rows` reports.
+    fn exec(rows: u64) -> MockExecResult {
+        MockExecResult {
+            last_insert_id: 0,
+            rows_affected: rows,
+        }
+    }
+
+    fn reason_row(comment: &str, reason: &str, count: i64) -> BTreeMap<&'static str, Value> {
+        [
+            ("comment_id", Value::Uuid(Some(id(comment)))),
+            ("reason", Value::String(Some(reason.into()))),
+            ("count", Value::BigInt(Some(count))),
+        ]
+        .into()
+    }
+
+    /// Empty pending-report summary rows.
+    fn no_reasons() -> Vec<BTreeMap<&'static str, Value>> {
+        Vec::new()
+    }
+
+    /// The `UPDATE comment_reports` statement marking pending reports
+    /// reviewed, if any.
+    fn report_review(log: &[String]) -> Option<&String> {
+        log.iter()
+            .find(|s| s.starts_with("UPDATE \"comment_reports\""))
+    }
+
     fn statements(log: &[Transaction]) -> Vec<String> {
         log.iter()
             .flat_map(|t| t.statements().iter().map(|s| s.to_string()))
@@ -582,16 +663,22 @@ mod tests {
             .append_query_results([vec![comment_row(CommentStatus::Visible)]])
             .append_query_results([vec![post_row()]])
             .append_query_results([vec![comment_row(CommentStatus::Visible)]])
+            .append_exec_results([exec(2)])
             .into_connection();
         delete_comment(&db, id(POST), id(COMMENT), id(OWNER), false)
             .await
             .expect("post owner may delete");
         let log = db.into_transaction_log();
         assert!(has_update(&log), "{:?}", statements(&log));
+        let log = statements(&log);
+        assert!(log.iter().any(|s| s.contains("\"deleted_at\" =")));
+        // Pending reports are settled by the delete.
+        let review = report_review(&log).expect("reports reviewed");
+        assert!(review.contains("\"status\" = 'reviewed'"), "{review}");
+        assert!(review.contains("\"status\" = 'pending'"), "{review}");
         assert!(
-            statements(&log)
-                .iter()
-                .any(|s| s.contains("\"deleted_at\" ="))
+            review.contains(&format!("\"reviewed_by\" = '{OWNER}'")),
+            "{review}"
         );
     }
 
@@ -613,6 +700,7 @@ mod tests {
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([vec![comment_row(CommentStatus::Visible)]])
             .append_query_results([vec![comment_row(CommentStatus::Visible)]])
+            .append_exec_results([exec(0)])
             .into_connection();
         delete_comment(&db, id(POST), id(COMMENT), id(AUTHOR), false)
             .await
@@ -632,7 +720,9 @@ mod tests {
                 .append_query_results([vec![comment_row(CommentStatus::Visible)]])
                 .append_query_results([vec![post_row()]])
                 .append_query_results([vec![comment_row(status)]])
+                .append_exec_results([exec(1)])
                 .append_query_results([no_users()])
+                .append_query_results([no_reasons()])
                 .into_connection();
             let res = set_comment_status(&db, id(POST), id(COMMENT), status, id(OWNER), false)
                 .await
@@ -649,6 +739,13 @@ mod tests {
                 update.contains(&format!("\"moderated_by\" = '{OWNER}'")),
                 "{update}"
             );
+            // Hide / spam settle pending reports; restoring leaves them.
+            assert_eq!(
+                report_review(&log).is_some(),
+                status != CommentStatus::Visible,
+                "{status:?}: {log:?}"
+            );
+            assert_eq!(res.reports.pending, 0);
         }
     }
 
@@ -682,7 +779,9 @@ mod tests {
             .append_query_results([vec![comment_row(CommentStatus::Visible)]])
             .append_query_results([vec![post_row()]])
             .append_query_results([vec![comment_row(CommentStatus::Spam)]])
+            .append_exec_results([exec(0)])
             .append_query_results([no_users()])
+            .append_query_results([no_reasons()])
             .into_connection();
         let res = set_comment_status(
             &db,
@@ -765,7 +864,7 @@ mod tests {
     fn owner_query_applies_filters() {
         let filter = OwnerCommentFilter {
             post_id: Some(id(POST)),
-            status: Some(CommentStatus::Spam),
+            status: Some(CommentListStatus::Is(CommentStatus::Spam)),
             search: Some("100%_off"),
         };
         let sql = sea_orm::QueryTrait::build(
@@ -796,6 +895,10 @@ mod tests {
             ]])
             .append_query_results([vec![post_row()]])
             .append_query_results([no_users()])
+            .append_query_results([vec![
+                reason_row(COMMENT, "other", 1),
+                reason_row(COMMENT, "spam", 2),
+            ]])
             .into_connection();
         let (items, total) =
             list_comments_on_owner_posts(&db, id(OWNER), OwnerCommentFilter::default(), 2, 2)
@@ -812,6 +915,11 @@ mod tests {
         assert_eq!(json["post_id"], POST);
         assert_eq!(json["status"], "hidden");
         assert_eq!(json["post"]["slug"], "my-post");
+        assert_eq!(
+            json["reports"],
+            serde_json::json!({"pending": 3, "reasons": ["spam", "other"]})
+        );
+        assert_eq!(items[1].reports.pending, 0);
 
         let log = statements(&db.into_transaction_log());
         let page = log.iter().find(|s| s.contains("LIMIT")).unwrap();
@@ -842,7 +950,7 @@ mod tests {
     fn counts_query_groups_by_status_without_order() {
         let filter = OwnerCommentFilter {
             post_id: Some(id(POST)),
-            status: Some(CommentStatus::Spam),
+            status: Some(CommentListStatus::Is(CommentStatus::Spam)),
             search: None,
         };
         let sql = sea_orm::QueryTrait::build(
@@ -887,15 +995,55 @@ mod tests {
             ]
             .into(),
         ];
+        let reported: BTreeMap<&str, Value> = [("num_items", Value::BigInt(Some(1)))].into();
         let db = MockDatabase::new(DatabaseBackend::Postgres)
             .append_query_results([rows])
+            .append_query_results([vec![reported]])
             .into_connection();
         let counts = count_comments_on_owner_posts(&db, id(OWNER), OwnerCommentFilter::default())
             .await
             .unwrap();
         assert_eq!(
             serde_json::to_value(&counts).unwrap(),
-            serde_json::json!({"all": 7, "visible": 5, "hidden": 0, "spam": 2})
+            serde_json::json!({"all": 7, "visible": 5, "hidden": 0, "spam": 2, "reported": 1})
         );
+        let log = statements(&db.into_transaction_log());
+        assert!(log[1].contains("EXISTS"), "{}", log[1]);
+        assert!(log[1].contains("'pending'"), "{}", log[1]);
+    }
+
+    #[test]
+    fn reported_filter_requires_a_pending_report() {
+        let filter = OwnerCommentFilter {
+            status: Some(CommentListStatus::Reported),
+            ..Default::default()
+        };
+        let sql = sea_orm::QueryTrait::build(
+            &owner_comments_query(id(OWNER), filter),
+            DatabaseBackend::Postgres,
+        )
+        .to_string();
+        assert!(
+            sql.contains("EXISTS(SELECT 1 FROM \"comment_reports\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("\"comment_reports\".\"comment_id\" = \"post_comments\".\"id\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("\"comment_reports\".\"status\" = 'pending'"),
+            "{sql}"
+        );
+        assert!(!sql.contains("\"post_comments\".\"status\" ="), "{sql}");
+        assert_eq!(
+            CommentListStatus::parse("reported"),
+            Some(CommentListStatus::Reported)
+        );
+        assert_eq!(
+            CommentListStatus::parse("hidden"),
+            Some(CommentListStatus::Is(CommentStatus::Hidden))
+        );
+        assert_eq!(CommentListStatus::parse("pending"), None);
     }
 }

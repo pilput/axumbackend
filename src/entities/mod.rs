@@ -3,6 +3,7 @@ pub mod auth_activity_logs;
 pub mod bookmark_folders;
 pub mod chat_conversations;
 pub mod chat_messages;
+pub mod comment_reports;
 pub mod corporate_actions;
 pub mod guild_channel_messages;
 pub mod guild_channels;

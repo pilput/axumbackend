@@ -1,13 +1,18 @@
 use crate::dto::comment::{
-    CommentPostPath, CommentRequest, CommentStatusRequest, MyPostCommentsQuery,
+    CommentPostPath, CommentReportRequest, CommentRequest, CommentStatusRequest,
+    MyPostCommentsQuery, ResolveCommentReportsRequest,
 };
 use crate::dto::validation::parse_canonical_uuid;
-use crate::http::auth::{AuthUser, is_super_admin};
+use crate::http::auth::{AuthUser, is_super_admin, require_auth};
 use crate::http::error::AppError;
-use crate::http::extract::{VBind, VPath, VQuery, bind_message, raw_path_param};
+use crate::http::extract::{VBind, VJsonOrDefault, VPath, VQuery, bind_message, raw_path_param};
+use crate::http::rate_limit::{self, RateLimiter};
 use crate::http::response::ApiResponse;
 use crate::infra::database::DbPool;
-use crate::models::comment::{CommentResponse, CommentStatusCounts, ManagedCommentResponse};
+use crate::models::comment::{
+    CommentReportResponse, CommentResponse, CommentStatusCounts, ManagedCommentResponse,
+    ResolvedCommentReports,
+};
 use crate::services::{
     self,
     comment::{CommentError, OwnerCommentFilter},
@@ -17,8 +22,10 @@ use axum::{
     Json, Router,
     extract::{FromRequestParts, State},
     http::{StatusCode, request::Parts},
-    routing::{get, patch, put},
+    middleware,
+    routing::{get, patch, post, put},
 };
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Domain error -> HTTP, with echobackend's domain texts as the `error`
@@ -32,6 +39,12 @@ impl From<CommentError> for AppError {
             CommentError::CommentNotFound => AppError::NotFound("comment not found".to_string()),
             CommentError::NotOwner => {
                 AppError::Forbidden("not authorized to modify this comment".to_string())
+            }
+            CommentError::CannotReportOwnComment => {
+                AppError::BadRequest("cannot report your own comment".to_string())
+            }
+            CommentError::NoPendingReports => {
+                AppError::Conflict("comment has no pending reports".to_string())
             }
             CommentError::SpamRejected(reason) => {
                 AppError::spam_rejected("Content rejected by anti-spam policy", "text", reason)
@@ -243,8 +256,102 @@ pub async fn get_comment_counts_on_my_posts(
     )))
 }
 
+/// Any signed-in reader reports a visible comment. Like `POST
+/// /api/posts/{id}/reports`, a repeat report by the same user also answers
+/// 201 and is not stored twice.
+pub async fn report_comment(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    ids: CommentIdsParam,
+    body: Result<VJsonOrDefault<CommentReportRequest>, AppError>,
+) -> Result<(StatusCode, Json<ApiResponse<()>>), AppError> {
+    let VJsonOrDefault(req) = body.map_err(bind_message(BIND_MESSAGE))?;
+    services::comment_report::report_comment(
+        &pool,
+        ids.post_id,
+        ids.comment_id,
+        auth_user.id,
+        &req.reason,
+        req.details,
+    )
+    .await
+    .map_err(comment_err("Failed to report comment"))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(ApiResponse::message("Report submitted")),
+    ))
+}
+
+/// The post owner (or a super admin) reads a comment's reports.
+pub async fn list_comment_reports(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    ids: CommentIdsParam,
+) -> Result<Json<ApiResponse<Vec<CommentReportResponse>>>, AppError> {
+    let is_admin = is_super_admin(&pool, auth_user.id).await;
+    let reports = services::comment_report::list_comment_reports(
+        &pool,
+        ids.post_id,
+        ids.comment_id,
+        auth_user.id,
+        is_admin,
+    )
+    .await
+    .map_err(comment_err("Failed to fetch comment reports"))?;
+
+    Ok(Json(ApiResponse::success_with_message(
+        "Comment reports fetched successfully",
+        reports,
+    )))
+}
+
+/// The post owner (or a super admin) settles every pending report of a
+/// comment as `reviewed` or `dismissed`. 409 when none is pending.
+pub async fn resolve_comment_reports(
+    State(pool): State<DbPool>,
+    auth_user: AuthUser,
+    ids: CommentIdsParam,
+    body: Result<VBind<ResolveCommentReportsRequest>, AppError>,
+) -> Result<Json<ApiResponse<ResolvedCommentReports>>, AppError> {
+    let VBind(req) = body.map_err(bind_message(BIND_MESSAGE))?;
+    let is_admin = is_super_admin(&pool, auth_user.id).await;
+    let resolved = services::comment_report::resolve_comment_reports(
+        &pool,
+        ids.post_id,
+        ids.comment_id,
+        req.review(),
+        auth_user.id,
+        is_admin,
+    )
+    .await
+    .map_err(comment_err("Failed to resolve comment reports"))?;
+
+    Ok(Json(ApiResponse::success_with_message(
+        "Comment reports resolved successfully",
+        resolved,
+    )))
+}
+
 pub fn routes() -> Router<AppState> {
+    let trust_proxy =
+        std::panic::catch_unwind(|| crate::config::HttpConfig::get().trust_proxy).unwrap_or(false);
+    // Same budget as post reports; `require_auth` runs first (added last) so
+    // a 401 never consumes it.
+    let report_limiter =
+        RateLimiter::new(10, Duration::from_secs(3600), trust_proxy).shared("comments:report");
     Router::new()
+        .route(
+            "/api/posts/{id}/comments/{comment_id}/reports",
+            post(report_comment)
+                .route_layer(middleware::from_fn_with_state(
+                    report_limiter,
+                    rate_limit::rate_limit,
+                ))
+                .route_layer(middleware::from_fn(require_auth))
+                .get(list_comment_reports)
+                .patch(resolve_comment_reports),
+        )
         .route("/api/posts/me/comments", get(get_comments_on_my_posts))
         .route(
             "/api/posts/me/comments/counts",

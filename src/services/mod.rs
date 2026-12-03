@@ -4,6 +4,7 @@ pub mod auth;
 pub mod bookmark;
 pub mod chat;
 pub mod comment;
+pub mod comment_report;
 pub mod corporate_action;
 pub mod exchange_rate;
 pub mod guild;

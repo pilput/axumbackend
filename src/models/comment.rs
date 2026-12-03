@@ -54,6 +54,56 @@ pub struct ManagedCommentResponse {
     pub moderated_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post: Option<CommentPostSummary>,
+    /// Pending reports on this comment.
+    pub reports: CommentReportSummary,
+}
+
+/// Pending reports of one comment, for the dashboard row.
+#[derive(Serialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct CommentReportSummary {
+    /// Number of `pending` reports.
+    pub pending: i64,
+    /// Distinct reasons of the pending reports, most frequent first.
+    pub reasons: Vec<String>,
+}
+
+/// One report of a comment, as shown to the post owner. The reporter is not
+/// disclosed.
+#[derive(Serialize)]
+pub struct CommentReportResponse {
+    pub id: Uuid,
+    pub comment_id: Uuid,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+    /// `pending`, `reviewed` or `dismissed`.
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub reviewed_at: Option<DateTime<Utc>>,
+}
+
+impl From<crate::entities::comment_reports::Model> for CommentReportResponse {
+    fn from(r: crate::entities::comment_reports::Model) -> Self {
+        Self {
+            id: r.id,
+            comment_id: r.comment_id,
+            reason: r.reason,
+            details: r.details,
+            status: r.status,
+            created_at: r.created_at.with_timezone(&Utc),
+            reviewed_at: to_utc(r.reviewed_at),
+        }
+    }
+}
+
+/// Result of resolving the pending reports of a comment.
+#[derive(Serialize)]
+pub struct ResolvedCommentReports {
+    pub comment_id: Uuid,
+    /// `reviewed` or `dismissed`.
+    pub status: String,
+    /// How many pending reports were resolved.
+    pub resolved: u64,
 }
 
 impl ManagedCommentResponse {
@@ -61,6 +111,7 @@ impl ManagedCommentResponse {
         comment: crate::entities::post_comments::Model,
         user: Option<User>,
         post: Option<CommentPostSummary>,
+        reports: CommentReportSummary,
     ) -> Self {
         let status = comment.status.clone();
         let moderated_at = to_utc(comment.moderated_at);
@@ -69,18 +120,22 @@ impl ManagedCommentResponse {
             status,
             moderated_at,
             post,
+            reports,
         }
     }
 }
 
 /// Live comments on the caller's posts per moderation status
-/// (`GET /api/posts/me/comments/counts`). `all` is the sum of the buckets.
+/// (`GET /api/posts/me/comments/counts`). `all` is the sum of the status
+/// buckets; `reported` (comments with a pending report, any status) overlaps
+/// them and is not part of `all`.
 #[derive(Serialize, Debug, Default, PartialEq, Eq)]
 pub struct CommentStatusCounts {
     pub all: i64,
     pub visible: i64,
     pub hidden: i64,
     pub spam: i64,
+    pub reported: i64,
 }
 
 impl CommentStatusCounts {

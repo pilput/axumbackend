@@ -15,7 +15,7 @@ fn required_oneof(value: &str, choices: &[&str]) -> garde::Result {
     }
 }
 
-fn report_reason<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
+pub(crate) fn report_reason<T: AsRef<str>>(value: &T, _: &()) -> garde::Result {
     required_oneof(value.as_ref(), &REASON_CHOICES)
 }
 
