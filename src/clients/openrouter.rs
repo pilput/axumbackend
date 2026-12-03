@@ -129,6 +129,7 @@ async fn call_api(
     model: Option<&str>,
     stream: bool,
     temperature: f64,
+    max_tokens: Option<u32>,
 ) -> Result<reqwest::Response, String> {
     let request = authorized_request(reqwest::Method::POST, "/chat/completions")?;
     let final_model = effective_model(model)
@@ -139,12 +140,19 @@ async fn call_api(
         0.7
     };
 
-    let request = request.json(&serde_json::json!({
+    let mut body = serde_json::json!({
         "model": final_model,
         "messages": messages,
         "stream": stream,
         "temperature": temperature,
-    }));
+    });
+    // Without `max_tokens` OpenRouter reserves the model's full output limit
+    // against the key's credit, which can reject a request that would only
+    // ever use a fraction of it.
+    if let Some(max_tokens) = max_tokens {
+        body["max_tokens"] = max_tokens.into();
+    }
+    let request = request.json(&body);
 
     // A streamed answer (especially with reasoning) can legitimately run past
     // `config.timeout`, so streams only bound the wait for the response head
@@ -183,7 +191,7 @@ pub async fn generate_response(
     model: Option<&str>,
     temperature: f64,
 ) -> Result<OpenRouterResponse, String> {
-    call_api(messages, model, false, temperature)
+    call_api(messages, model, false, temperature, None)
         .await?
         .json::<OpenRouterResponse>()
         .await
@@ -192,13 +200,15 @@ pub async fn generate_response(
 
 /// Streaming chat completion. The returned stream yields content chunks and
 /// the final token usage; upstream/read failures surface as
-/// [`StreamEvent::Error`].
+/// [`StreamEvent::Error`]. `max_tokens` caps the completion (reasoning
+/// included); `None` leaves it to the model's own limit.
 pub async fn generate_stream(
     messages: &[OpenRouterMessage],
     model: Option<&str>,
     temperature: f64,
+    max_tokens: Option<u32>,
 ) -> Result<impl tokio_stream::Stream<Item = StreamEvent>, String> {
-    let response = call_api(messages, model, true, temperature).await?;
+    let response = call_api(messages, model, true, temperature, max_tokens).await?;
     Ok(decode_stream(response))
 }
 
@@ -356,6 +366,17 @@ pub fn stream_error_message(err: &str) -> String {
         }
     }
     err.to_string()
+}
+
+/// Generic message shown to clients when generation fails. The upstream
+/// detail (credit limits, key settings URLs, provider names) is logged with
+/// `context` and never sent to the browser.
+pub const CLIENT_ERROR_MESSAGE: &str = "AI generation failed. Please try again later.";
+
+/// Logs an upstream failure and returns [`CLIENT_ERROR_MESSAGE`].
+pub fn client_error_message(context: &str, err: &str) -> &'static str {
+    tracing::warn!(error = %stream_error_message(err), "{context}");
+    CLIENT_ERROR_MESSAGE
 }
 
 #[cfg(test)]

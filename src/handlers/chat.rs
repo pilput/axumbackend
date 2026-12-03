@@ -326,11 +326,12 @@ fn ai_stream_response(
             &preparation.context_messages,
             preparation.model.as_deref(),
             preparation.temperature,
+            None,
         )
         .await
         {
             Err(err) => {
-                yield sse_error_event(&openrouter::stream_error_message(&err));
+                yield sse_error_event(openrouter::client_error_message("chat stream request failed", &err));
             }
             Ok(events) => {
                 tokio::pin!(events);
@@ -356,7 +357,7 @@ fn ai_stream_response(
                 }
 
                 if let Some(err) = failed {
-                    yield sse_error_event(&openrouter::stream_error_message(&err));
+                    yield sse_error_event(openrouter::client_error_message("chat stream failed", &err));
                 } else if content.is_empty() {
                     yield sse_error_event("OpenRouter returned an empty response");
                 } else {

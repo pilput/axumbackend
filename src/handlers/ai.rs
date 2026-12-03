@@ -91,13 +91,19 @@ pub async fn generate_article(
     let chosen = ai_models::resolve_model(req.model.as_deref(), &default_model).await?;
     let model = chosen.clone().unwrap_or(default_model);
     let messages = article_generation::build_messages(&req);
+    let max_tokens = req.length().max_tokens();
 
     let stream = async_stream::stream! {
-        match openrouter::generate_stream(&messages, chosen.as_deref(), article_generation::ARTICLE_TEMPERATURE)
-            .await
+        match openrouter::generate_stream(
+            &messages,
+            chosen.as_deref(),
+            article_generation::ARTICLE_TEMPERATURE,
+            Some(max_tokens),
+        )
+        .await
         {
             Err(err) => {
-                yield sse_error_event(&openrouter::stream_error_message(&err));
+                yield sse_error_event(openrouter::client_error_message("article generation request failed", &err));
             }
             Ok(events) => {
                 tokio::pin!(events);
@@ -119,7 +125,7 @@ pub async fn generate_article(
                 }
 
                 if let Some(err) = failed {
-                    yield sse_error_event(&openrouter::stream_error_message(&err));
+                    yield sse_error_event(openrouter::client_error_message("article generation stream failed", &err));
                 } else if content.is_empty() {
                     yield sse_error_event("OpenRouter returned an empty response");
                 } else {

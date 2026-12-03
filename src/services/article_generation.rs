@@ -91,6 +91,18 @@ impl ArticleLength {
             Self::Long => 1500,
         }
     }
+
+    /// Completion cap sent to OpenRouter as `max_tokens`. Well above the HTML
+    /// for the target length, leaving room for reasoning models, but far below
+    /// a model's full output limit, which OpenRouter would otherwise reserve
+    /// against the key's credit.
+    pub fn max_tokens(self) -> u32 {
+        match self {
+            Self::Short => 8_000,
+            Self::Medium => 12_000,
+            Self::Long => 16_000,
+        }
+    }
 }
 
 /// Whether article generation can run (API key + default model configured).
@@ -209,5 +221,7 @@ mod tests {
         assert_eq!(ArticleLength::parse("medium").unwrap().target_words(), 800);
         assert_eq!(ArticleLength::parse("long").unwrap().target_words(), 1500);
         assert_eq!(ArticleLength::parse("huge"), None);
+        assert!(ArticleLength::Short.max_tokens() < ArticleLength::Long.max_tokens());
+        assert!(ArticleLength::Long.max_tokens() <= 16_000);
     }
 }
