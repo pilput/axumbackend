@@ -74,15 +74,31 @@ pub struct UserListQuery {
     pub order_by: Option<String>,
     #[garde(skip)]
     pub order_direction: Option<String>,
-    /// Case-insensitive substring of username, email, first or last name.
-    #[garde(inner(length(chars, max = 200)))]
+    /// Case-insensitive substring of username, email, first or last name;
+    /// checked with [`parse_user_search`].
+    #[garde(skip)]
     pub search: Option<String>,
     /// `admin`, `user` or empty/`all` (see [`UserRoleFilter`]).
     #[garde(skip)]
     pub role: Option<String>,
 }
 
-/// Super-admin filter of the admin user list.
+/// echobackend `MaxUserSearchLength` (characters).
+pub const MAX_USER_SEARCH_LENGTH: usize = 200;
+
+/// echobackend `ParseUserSearch`: trims, rejects more than
+/// [`MAX_USER_SEARCH_LENGTH`] characters.
+pub fn parse_user_search(value: Option<&str>) -> Result<&str, String> {
+    let value = value.unwrap_or_default().trim();
+    if value.chars().count() > MAX_USER_SEARCH_LENGTH {
+        return Err(format!(
+            "search must be at most {MAX_USER_SEARCH_LENGTH} characters"
+        ));
+    }
+    Ok(value)
+}
+
+/// Super-admin filter of the admin user list (echobackend `UserRoleFilter`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum UserRoleFilter {
     #[default]
@@ -143,6 +159,31 @@ pub struct UpdateUserRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn role_filter_parses_like_echobackend() {
+        assert_eq!(UserRoleFilter::parse(None), Ok(UserRoleFilter::All));
+        assert_eq!(UserRoleFilter::parse(Some("all")), Ok(UserRoleFilter::All));
+        assert_eq!(
+            UserRoleFilter::parse(Some("admin")),
+            Ok(UserRoleFilter::Admin)
+        );
+        assert_eq!(
+            UserRoleFilter::parse(Some("user")),
+            Ok(UserRoleFilter::User)
+        );
+        assert!(UserRoleFilter::parse(Some("Admin")).is_err());
+    }
+
+    #[test]
+    fn user_search_is_trimmed_and_capped_in_chars() {
+        assert_eq!(parse_user_search(Some("  bob ")), Ok("bob"));
+        assert_eq!(parse_user_search(None), Ok(""));
+        let at_cap = "é".repeat(MAX_USER_SEARCH_LENGTH);
+        assert!(parse_user_search(Some(&at_cap)).is_ok());
+        let over = "a".repeat(MAX_USER_SEARCH_LENGTH + 1);
+        assert!(parse_user_search(Some(&over)).is_err());
+    }
 
     #[test]
     fn test_follow_request_requires_uuid() {
