@@ -74,6 +74,32 @@ pub struct UserListQuery {
     pub order_by: Option<String>,
     #[garde(skip)]
     pub order_direction: Option<String>,
+    /// Case-insensitive substring of username, email, first or last name.
+    #[garde(inner(length(chars, max = 200)))]
+    pub search: Option<String>,
+    /// `admin`, `user` or empty/`all` (see [`UserRoleFilter`]).
+    #[garde(skip)]
+    pub role: Option<String>,
+}
+
+/// Super-admin filter of the admin user list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UserRoleFilter {
+    #[default]
+    All,
+    Admin,
+    User,
+}
+
+impl UserRoleFilter {
+    pub fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("") | Some("all") => Ok(Self::All),
+            Some("admin") => Ok(Self::Admin),
+            Some("user") => Ok(Self::User),
+            _ => Err("role must be all, admin, or user".to_string()),
+        }
+    }
 }
 
 #[derive(Deserialize, Validate)]

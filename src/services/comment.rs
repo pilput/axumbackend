@@ -374,7 +374,7 @@ pub struct OwnerCommentFilter<'a> {
 
 /// Escapes `LIKE` wildcards so `search` matches literally (PostgreSQL's
 /// default escape character is `\`).
-fn like_escape(value: &str) -> String {
+pub(crate) fn like_escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if matches!(ch, '\\' | '%' | '_') {

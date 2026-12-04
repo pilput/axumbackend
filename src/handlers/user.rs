@@ -2,7 +2,7 @@ use crate::dto::common::{PaginationQuery, UsernamePath};
 use crate::dto::stats::StatsQuery;
 use crate::dto::user::{
     CreateUserRequest, FollowRequest, UpdateUserRequest, UserDeletedFilter, UserDetailQuery,
-    UserIdPath, UserListQuery,
+    UserIdPath, UserListQuery, UserRoleFilter,
 };
 use crate::dto::validation::{parse_canonical_uuid, parse_pagination};
 use crate::http::auth::{AdminUser, AuthUser};
@@ -114,13 +114,19 @@ pub async fn get_users(
     let (limit, offset) = parse_pagination(query.offset.as_deref(), query.limit.as_deref(), 10);
     let deleted_filter = UserDeletedFilter::parse(query.deleted.as_deref())
         .map_err(|err| AppError::bad_request("Invalid deleted filter", Some(err)))?;
+    let role_filter = UserRoleFilter::parse(query.role.as_deref())
+        .map_err(|err| AppError::bad_request("Invalid role filter", Some(err)))?;
     // echobackend `ParseUserOrderDesc`: only the exact string "asc" ascends.
     let order_desc = query.order_direction.as_deref() != Some("asc");
     let (users, total) = services::user::get_users(
         &pool,
         offset,
         limit,
-        deleted_filter,
+        services::user::UserListFilter {
+            deleted: deleted_filter,
+            role: role_filter,
+            search: query.search.as_deref().map(str::trim),
+        },
         query.order_by.as_deref(),
         order_desc,
     )

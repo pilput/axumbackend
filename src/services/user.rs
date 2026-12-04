@@ -1,13 +1,15 @@
-use crate::dto::user::UserDeletedFilter;
+use crate::dto::user::{UserDeletedFilter, UserRoleFilter};
 use crate::entities::users;
 use crate::models::user::{UserResponse, UserView};
 use crate::services::auth::{email_matches, is_unique_violation, normalize_email};
+use crate::services::comment::like_escape;
 use crate::services::pagination::paginate;
 use crate::services::user_hydration;
 use chrono::Utc;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder, Set,
+    IntoActiveModel, QueryFilter, QueryOrder, Select, Set,
 };
 use uuid::Uuid;
 
@@ -113,19 +115,52 @@ pub async fn get_by_username(
     }
 }
 
-pub async fn get_users(
-    db: &DatabaseConnection,
-    offset: i64,
-    limit: i64,
-    deleted_filter: UserDeletedFilter,
+/// Filters of the admin user list (`GET /api/users`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UserListFilter<'a> {
+    pub deleted: UserDeletedFilter,
+    pub role: UserRoleFilter,
+    /// Trimmed search text; empty means no search.
+    pub search: Option<&'a str>,
+}
+
+/// The filtered, ordered `SELECT` behind [`get_users`].
+fn users_list_query(
+    filter: UserListFilter<'_>,
     order_by: Option<&str>,
     order_desc: bool,
-) -> Result<(Vec<UserResponse>, i64), DbErr> {
-    let query = users::Entity::find().filter(match deleted_filter {
+) -> Select<users::Entity> {
+    let mut query = users::Entity::find().filter(match filter.deleted {
         UserDeletedFilter::Active => Condition::all().add(users::Column::DeletedAt.is_null()),
         UserDeletedFilter::Only => Condition::all().add(users::Column::DeletedAt.is_not_null()),
         UserDeletedFilter::All => Condition::all(),
     });
+    match filter.role {
+        UserRoleFilter::All => {}
+        UserRoleFilter::Admin => query = query.filter(users::Column::IsSuperAdmin.eq(true)),
+        // `is_super_admin` is nullable: NULL counts as a regular user.
+        UserRoleFilter::User => {
+            query = query.filter(
+                Condition::any()
+                    .add(users::Column::IsSuperAdmin.eq(false))
+                    .add(users::Column::IsSuperAdmin.is_null()),
+            )
+        }
+    }
+    if let Some(search) = filter.search.filter(|s| !s.is_empty()) {
+        // Scoped: `PgExpr::contains` would shadow `str::contains` module-wide.
+        use sea_orm::sea_query::extension::postgres::PgExpr;
+        let pattern = format!("%{}%", like_escape(search));
+        let col = |c: users::Column| Expr::col((users::Entity, c)).ilike(pattern.clone());
+        query = query.filter(
+            Condition::any()
+                .add(col(users::Column::Username))
+                .add(col(users::Column::Email))
+                .add(col(users::Column::FirstName))
+                .add(col(users::Column::LastName)),
+        );
+    }
+    let deleted_filter = filter.deleted;
     let order_column = match order_by {
         Some("last_logged_at") => users::Column::LastLoggedAt,
         Some("username") => users::Column::Username,
@@ -136,7 +171,7 @@ pub async fn get_users(
     // regardless of asc/desc (Postgres defaults to NULLS FIRST on DESC).
     let nulls = sea_orm::sea_query::NullOrdering::Last;
     let default_order = !matches!(order_by, Some("last_logged_at" | "username" | "email"));
-    let query = if default_order && deleted_filter == UserDeletedFilter::Only {
+    if default_order && deleted_filter == UserDeletedFilter::Only {
         // echobackend: the trash view's default order is the deletion time,
         // newest first, whatever `order_direction` says (no NULLS LAST).
         query.order_by(users::Column::DeletedAt, sea_orm::Order::Desc)
@@ -144,7 +179,18 @@ pub async fn get_users(
         query.order_by_with_nulls(order_column, sea_orm::Order::Desc, nulls)
     } else {
         query.order_by_with_nulls(order_column, sea_orm::Order::Asc, nulls)
-    };
+    }
+}
+
+pub async fn get_users(
+    db: &DatabaseConnection,
+    offset: i64,
+    limit: i64,
+    filter: UserListFilter<'_>,
+    order_by: Option<&str>,
+    order_desc: bool,
+) -> Result<(Vec<UserResponse>, i64), DbErr> {
+    let query = users_list_query(filter, order_by, order_desc);
     let (user_models, total) =
         paginate(db, query, offset.max(0) as u64, limit.max(0) as u64).await?;
 
@@ -366,4 +412,72 @@ pub async fn update_user(
     let updated = active.update(db).await?;
 
     Ok(hydrate_user(db, updated, UserView::Admin).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DatabaseBackend, QueryTrait};
+
+    fn sql(filter: UserListFilter<'_>) -> String {
+        users_list_query(filter, Some("last_logged_at"), true)
+            .build(DatabaseBackend::Postgres)
+            .to_string()
+    }
+
+    #[test]
+    fn list_query_without_filters_only_hides_deleted() {
+        let sql = sql(UserListFilter::default());
+        assert!(sql.contains("\"users\".\"deleted_at\" IS NULL"), "{sql}");
+        assert!(!sql.contains("ILIKE"), "{sql}");
+        assert!(!sql.contains("\"is_super_admin\" ="), "{sql}");
+        assert!(
+            sql.contains("ORDER BY \"users\".\"last_logged_at\" DESC NULLS LAST"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn list_query_searches_name_and_email_escaped() {
+        let sql = sql(UserListFilter {
+            search: Some("100%_x"),
+            ..Default::default()
+        });
+        for col in ["username", "email", "first_name", "last_name"] {
+            assert!(sql.contains(&format!("\"users\".\"{col}\" ILIKE")), "{sql}");
+        }
+        assert!(sql.contains(r"100\\%\\_x"), "{sql}");
+    }
+
+    #[test]
+    fn list_query_empty_search_is_ignored() {
+        let sql = sql(UserListFilter {
+            search: Some(""),
+            ..Default::default()
+        });
+        assert!(!sql.contains("ILIKE"), "{sql}");
+    }
+
+    #[test]
+    fn list_query_role_filters() {
+        let admin = sql(UserListFilter {
+            role: UserRoleFilter::Admin,
+            ..Default::default()
+        });
+        assert!(
+            admin.contains("\"users\".\"is_super_admin\" = TRUE"),
+            "{admin}"
+        );
+
+        let user = sql(UserListFilter {
+            role: UserRoleFilter::User,
+            ..Default::default()
+        });
+        assert!(
+            user.contains(
+                "(\"users\".\"is_super_admin\" = FALSE OR \"users\".\"is_super_admin\" IS NULL)"
+            ),
+            "{user}"
+        );
+    }
 }
