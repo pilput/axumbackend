@@ -341,9 +341,20 @@ pub(super) async fn issue_rotated_token(
         if result.rows_affected == 0 {
             txn.rollback().await?;
             // A concurrent refresh rotated this row between our read and our
-            // write. With a grace window that is the same benign race handled
-            // in refresh_token, so mint a sibling instead of failing.
-            if refresh_token_grace() <= Duration::zero() {
+            // write, or a concurrent logout/revoke deleted it. Only mint a
+            // sibling if the row still exists and is within the grace window.
+            let grace = refresh_token_grace();
+            if grace <= Duration::zero() {
+                return Err(AuthError::InvalidToken);
+            }
+            let Some(latest) = sessions::Entity::find_by_id(current.id).one(db).await? else {
+                return Err(AuthError::InvalidToken);
+            };
+            let now = Utc::now();
+            let within_grace = latest
+                .rotated_at
+                .is_some_and(|rotated_at| now <= rotated_at.with_timezone(&Utc) + grace);
+            if !within_grace || now > latest.absolute_expires_at.with_timezone(&Utc) {
                 return Err(AuthError::InvalidToken);
             }
             new_session(next).insert(db).await?;

@@ -200,7 +200,7 @@ pub async fn toggle_bookmark(
     }
 
     let now = Utc::now();
-    let bookmark = post_bookmarks::ActiveModel {
+    let bookmark = match (post_bookmarks::ActiveModel {
         id: Set(Uuid::now_v7()),
         post_id: Set(post_id),
         user_id: Set(user_id),
@@ -209,9 +209,32 @@ pub async fn toggle_bookmark(
         notes: Set(notes),
         created_at: Set(Some(now.into())),
         updated_at: Set(Some(now.into())),
-    }
+    })
     .insert(db)
-    .await?;
+    .await
+    {
+        Ok(bookmark) => bookmark,
+        Err(err) if crate::services::auth::is_unique_violation(&err) => {
+            // Unique (user_id, post_id): a concurrent double-click already
+            // added the bookmark between our lookup and insert.
+            if let Some(existing) = post_bookmarks::Entity::find()
+                .filter(post_bookmarks::Column::UserId.eq(user_id))
+                .filter(post_bookmarks::Column::PostId.eq(post_id))
+                .one(db)
+                .await?
+            {
+                return Ok(ToggleBookmarkResponse {
+                    action: "added".to_string(),
+                    bookmark: Some(hydrate_bookmark(db, existing).await?),
+                });
+            }
+            return Ok(ToggleBookmarkResponse {
+                action: "removed".to_string(),
+                bookmark: None,
+            });
+        }
+        Err(err) => return Err(err.into()),
+    };
 
     Ok(ToggleBookmarkResponse {
         action: "added".to_string(),

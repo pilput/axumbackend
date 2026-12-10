@@ -90,14 +90,21 @@ pub async fn like_post(
     }
 
     let now = Utc::now();
-    post_likes::ActiveModel {
+    if let Err(err) = (post_likes::ActiveModel {
         id: Set(Uuid::now_v7()),
         post_id: Set(post_id),
         user_id: Set(user_id),
         created_at: Set(Some(now.into())),
-    }
+    })
     .insert(db)
-    .await?;
+    .await
+    {
+        // Unique (post_id, user_id): a concurrent double-click lost the race.
+        if crate::services::auth::is_unique_violation(&err) {
+            return Err(PostLikeError::AlreadyLiked);
+        }
+        return Err(err.into());
+    }
 
     Ok(())
 }

@@ -54,8 +54,11 @@ pub async fn record_view(
 
     ensure_post_viewable(db, post_id).await?;
 
-    if !viewer.has_viewed(db, post_id).await? {
-        insert_view(db, post_id, viewer.user_id(), client).await?;
+    if !viewer.has_viewed(db, post_id).await?
+        && let Err(err) = insert_view(db, post_id, viewer.user_id(), client).await
+        && !(viewer.user_id().is_some() && crate::services::auth::is_unique_violation(&err))
+    {
+        return Err(err.into());
     }
 
     if let Some(marker) = &marker {

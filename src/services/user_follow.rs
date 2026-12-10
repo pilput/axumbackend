@@ -92,16 +92,24 @@ pub async fn follow_user(
         return Err(UserFollowError::CannotFollowSelf);
     }
 
-    user_follows::ActiveModel {
+    if let Err(err) = (user_follows::ActiveModel {
         id: Set(Uuid::now_v7()),
         follower_id: Set(follower_id),
         following_id: Set(following_id),
         created_at: Set(Some(Utc::now().into())),
         updated_at: Set(Some(Utc::now().into())),
         deleted_at: Set(None),
-    }
+    })
     .insert(db)
-    .await?;
+    .await
+    {
+        // Unique active follow (follower_id, following_id): a concurrent
+        // double-click lost the race.
+        if crate::services::auth::is_unique_violation(&err) {
+            return Err(UserFollowError::AlreadyFollowing);
+        }
+        return Err(err.into());
+    }
 
     notify_followed_user(db, follower_id, following_id).await;
 

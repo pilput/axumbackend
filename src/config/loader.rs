@@ -267,13 +267,15 @@ impl GitHubConfig {
 
 impl MarketConfig {
     pub fn from_env() -> Self {
-        let key = env_string_alias(
-            &["RAPIDAPI_KEY", "RAPIDAPI_IDX_KEY", "RAPIDAPI_QUOTE_KEY"],
-            "",
-        );
         Self {
-            rapidapi_key: key.clone(),
-            rapidapi_idx_key: key,
+            rapidapi_key: env_string_alias(
+                &["RAPIDAPI_QUOTE_KEY", "RAPIDAPI_KEY", "RAPIDAPI_IDX_KEY"],
+                "",
+            ),
+            rapidapi_idx_key: env_string_alias(
+                &["RAPIDAPI_IDX_KEY", "RAPIDAPI_KEY", "RAPIDAPI_QUOTE_KEY"],
+                "",
+            ),
         }
     }
 }
