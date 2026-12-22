@@ -53,6 +53,9 @@ jobs:
         uses: useblacksmith/build-push-action@v2
         with:
           context: .
+          # Always rerun `apk upgrade`: a cached layer would keep old Alpine
+          # packages. The Rust build stages stay cached.
+          no-cache-filters: production
           load: true
           push: false
           tags: axumbackend:scan
