@@ -10,29 +10,36 @@ use sea_orm::{
 };
 use std::collections::HashSet;
 
+/// Trims names, drops empty ones and keeps the first of names that differ only
+/// by case ("React", "react").
 fn normalize_tag_names(tag_names: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
-    let mut normalized = Vec::new();
-
-    for name in tag_names
+    tag_names
         .iter()
         .map(|tag| tag.trim())
-        .filter(|tag| !tag.is_empty())
-    {
-        if seen.insert(name.to_string()) {
-            normalized.push(name.to_string());
-        }
-    }
+        .filter(|tag| !tag.is_empty() && seen.insert(tag.to_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
 
-    normalized
+/// The existing tag a requested name refers to: the exact name if there is
+/// one, else the oldest tag that differs only by case.
+fn match_existing_tag<'a>(existing: &'a [tags::Model], name: &str) -> Option<&'a tags::Model> {
+    let lower = name.to_lowercase();
+    existing.iter().find(|tag| tag.name == name).or_else(|| {
+        existing
+            .iter()
+            .filter(|tag| tag.name.to_lowercase() == lower)
+            .min_by_key(|tag| tag.id)
+    })
 }
 
 /// Replaces a post's tag set with a fixed number of queries, whatever the
-/// tag count. Tags are found or created like echobackend's
-/// `FindOrCreateByName`: existing names are read first, and missing ones are
-/// inserted with `ON CONFLICT (name) DO NOTHING`, so a tag introduced by two
-/// requests at once doesn't hit the unique index `idx_tags_name`. Run it in
-/// the same transaction as the post write.
+/// tag count. Existing tags are read first and reused ignoring case (unlike
+/// echobackend's exact `FindOrCreateByName`), so "React" doesn't create a twin
+/// of "react". Missing ones are inserted with `ON CONFLICT (name) DO NOTHING`,
+/// so a tag introduced by two requests at once doesn't hit the unique index
+/// `idx_tags_name`. Run it in the same transaction as the post write.
 async fn replace_post_tags<C: ConnectionTrait>(
     db: &C,
     post_id: uuid::Uuid,
@@ -48,18 +55,18 @@ async fn replace_post_tags<C: ConnectionTrait>(
         return Ok(());
     }
 
-    let find_tags = |names: Vec<String>| {
-        tags::Entity::find()
-            .filter(tags::Column::Name.is_in(names))
-            .all(db)
-    };
-    let mut found = find_tags(names.clone()).await?;
-    let known: HashSet<&str> = found.iter().map(|tag| tag.name.as_str()).collect();
-    let mut missing: Vec<String> = names
-        .iter()
-        .filter(|name| !known.contains(name.as_str()))
-        .cloned()
-        .collect();
+    let existing = tags::Entity::find()
+        .filter(crate::services::tag::name_in_ignoring_case(&names))
+        .all(db)
+        .await?;
+    let mut tag_ids = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    for name in &names {
+        match match_existing_tag(&existing, name) {
+            Some(tag) => tag_ids.push(tag.id),
+            None => missing.push(name.clone()),
+        }
+    }
     // A fixed insert order keeps two transactions creating the same new tags
     // from deadlocking on the unique index.
     missing.sort_unstable();
@@ -79,19 +86,23 @@ async fn replace_post_tags<C: ConnectionTrait>(
         .exec_without_returning(db)
         .await?;
         // Either our insert or a concurrent winner's row is there now.
-        found.extend(find_tags(missing).await?);
+        let created = tags::Entity::find()
+            .filter(tags::Column::Name.is_in(missing))
+            .all(db)
+            .await?;
+        tag_ids.extend(created.iter().map(|tag| tag.id));
     }
-    if found.len() != names.len() {
+    if tag_ids.len() != names.len() {
         return Err(DbErr::RecordNotFound(format!(
             "expected {} tags, found {}",
             names.len(),
-            found.len()
+            tag_ids.len()
         )));
     }
 
-    posts_to_tags::Entity::insert_many(found.iter().map(|tag| posts_to_tags::ActiveModel {
+    posts_to_tags::Entity::insert_many(tag_ids.iter().map(|tag_id| posts_to_tags::ActiveModel {
         post_id: Set(post_id),
-        tag_id: Set(tag.id),
+        tag_id: Set(*tag_id),
     }))
     .on_conflict_do_nothing_on([posts_to_tags::Column::PostId, posts_to_tags::Column::TagId])
     .exec_without_returning(db)
@@ -349,6 +360,27 @@ mod tests {
         let normalized = normalize_tag_names(&input);
 
         assert_eq!(normalized, vec!["rust", "axum", "sea-orm"]);
+    }
+
+    #[test]
+    fn normalize_tag_names_ignores_case() {
+        let input = ["React", "react", "REACT", "Rust"].map(str::to_string);
+        assert_eq!(normalize_tag_names(&input), vec!["React", "Rust"]);
+    }
+
+    #[test]
+    fn existing_tag_prefers_exact_name_then_oldest_case_variant() {
+        let tag = |id, name: &str| tags::Model {
+            id,
+            name: name.to_string(),
+            created_at: None,
+        };
+        let existing = [tag(9, "REACT"), tag(4, "react"), tag(6, "React")];
+        let id_of = |name| match_existing_tag(&existing, name).map(|tag| tag.id);
+
+        assert_eq!(id_of("React"), Some(6));
+        assert_eq!(id_of("rEact"), Some(4));
+        assert_eq!(id_of("reac"), None);
     }
 
     fn update_input() -> UpdatePostInput {

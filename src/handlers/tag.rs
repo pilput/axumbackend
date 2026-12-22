@@ -48,6 +48,10 @@ fn tag_not_found(id: u32) -> AppError {
     AppError::not_found("Tag not found", Some(detail.to_string()))
 }
 
+fn tag_name_conflict() -> AppError {
+    AppError::conflict("Tag already exists", "tag name already in use")
+}
+
 /// The `tags.id` (int4) a parsed id can name; ids past `i32::MAX` match no
 /// row, like echobackend's lookup.
 fn db_tag_id(id: u32) -> Option<i32> {
@@ -95,7 +99,14 @@ pub async fn create_tag(
     body: Result<VBind<CreateTagRequest>, AppError>,
 ) -> Result<(axum::http::StatusCode, Json<ApiResponse<Tag>>), AppError> {
     let VBind(req) = body.map_err(bind_message(BIND_MESSAGE))?;
-    // echobackend: any create failure, a duplicate name included, is a 500.
+    // Unlike echobackend (500 on an exact duplicate), a name that is taken,
+    // ignoring case, is a 409.
+    if services::tag::tag_name_taken(&pool, &req.name, None)
+        .await
+        .map_err(|e| AppError::from(e).context("Failed to create tag"))?
+    {
+        return Err(tag_name_conflict());
+    }
     let tag = services::tag::create_tag(&pool, req.name)
         .await
         .map_err(|e| AppError::from(e).context("Failed to create tag"))?;
@@ -135,6 +146,12 @@ pub async fn update_tag(
     let Some(db_id) = db_tag_id(id) else {
         return Err(tag_not_found(id));
     };
+    if services::tag::tag_name_taken(&pool, &req.name, Some(db_id))
+        .await
+        .map_err(|e| AppError::from(e).context("Failed to update tag"))?
+    {
+        return Err(tag_name_conflict());
+    }
     match services::tag::update_tag(&pool, db_id, req.name)
         .await
         .map_err(|e| AppError::from(e).context("Failed to update tag"))?

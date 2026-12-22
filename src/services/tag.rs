@@ -2,10 +2,32 @@ use crate::entities::tags;
 use crate::infra::cache;
 use crate::models::tag::{SitemapTag, Tag, TrendingTag};
 use chrono::Utc;
+use sea_orm::sea_query::{Expr, Func, SimpleExpr};
 use sea_orm::{
-    ActiveModelTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, IntoActiveModel,
-    QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
+
+/// `LOWER(name) IN (...)`: tags named like any of `names`, ignoring case.
+pub(crate) fn name_in_ignoring_case(names: &[String]) -> SimpleExpr {
+    // Scoped: at module level its `max` clashes with `Ord::max`.
+    use sea_orm::sea_query::ExprTrait;
+    Expr::expr(Func::lower(Expr::col((tags::Entity, tags::Column::Name))))
+        .is_in(names.iter().map(|name| name.to_lowercase()))
+}
+
+/// Whether a tag other than `except_id` already has this name, ignoring case.
+pub async fn tag_name_taken(
+    db: &DatabaseConnection,
+    name: &str,
+    except_id: Option<i32>,
+) -> Result<bool, DbErr> {
+    let mut query = tags::Entity::find().filter(name_in_ignoring_case(&[name.to_string()]));
+    if let Some(id) = except_id {
+        query = query.filter(tags::Column::Id.ne(id));
+    }
+    Ok(query.count(db).await? > 0)
+}
 
 pub async fn get_tag_by_id(db: &DatabaseConnection, id: i32) -> Result<Option<Tag>, DbErr> {
     let tag = tags::Entity::find_by_id(id).one(db).await?;
@@ -156,4 +178,22 @@ async fn query_trending_tags(
             trending_score: row.trending_score,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{DbBackend, QueryTrait};
+
+    #[test]
+    fn name_filter_ignores_case() {
+        let sql = tags::Entity::find()
+            .filter(name_in_ignoring_case(&["React".into(), "Rust".into()]))
+            .build(DbBackend::Postgres)
+            .to_string();
+        assert!(
+            sql.ends_with(r#"WHERE LOWER("tags"."name") IN ('react', 'rust')"#),
+            "{sql}"
+        );
+    }
 }
