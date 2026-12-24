@@ -1,6 +1,6 @@
 use crate::dto::user::{UserDeletedFilter, UserRoleFilter};
 use crate::entities::users;
-use crate::models::user::{UserResponse, UserView};
+use crate::models::user::{SitemapUser, UserResponse, UserView};
 use crate::services::auth::{email_matches, is_unique_violation, normalize_email};
 use crate::services::comment::like_escape;
 use crate::services::pagination::paginate;
@@ -9,7 +9,7 @@ use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait,
-    IntoActiveModel, QueryFilter, QueryOrder, Select, Set,
+    FromQueryResult, IntoActiveModel, QueryFilter, QueryOrder, Select, Set,
 };
 use uuid::Uuid;
 
@@ -180,6 +180,51 @@ fn users_list_query(
     } else {
         query.order_by_with_nulls(order_column, sea_orm::Order::Asc, nulls)
     }
+}
+
+/// Writers for the public sitemap: only users with at least one visible post,
+/// so accounts that never published are not enumerable. `updated_at` also
+/// moves when a new post is published, since the profile page lists posts.
+pub async fn get_users_for_sitemap(
+    db: &DatabaseConnection,
+    limit: i64,
+) -> Result<Vec<SitemapUser>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        username: String,
+        created_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+        updated_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    }
+
+    let rows: Vec<Row> = Row::find_by_statement(sea_orm::Statement::from_sql_and_values(
+        sea_orm::DbBackend::Postgres,
+        r#"
+        SELECT
+            u.username,
+            u.created_at,
+            GREATEST(u.updated_at, MAX(p.created_at)) AS updated_at
+        FROM users u
+        INNER JOIN posts p ON p.created_by = u.id
+        WHERE u.deleted_at IS NULL
+            AND u.username IS NOT NULL AND u.username <> ''
+            AND p.published = true AND p.hidden_at IS NULL
+        GROUP BY u.id, u.username, u.created_at, u.updated_at
+        ORDER BY u.username ASC
+        LIMIT $1
+        "#,
+        vec![limit.max(0).into()],
+    ))
+    .all(db)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| SitemapUser {
+            username: row.username,
+            created_at: row.created_at.map(|dt| dt.with_timezone(&Utc)),
+            updated_at: row.updated_at.map(|dt| dt.with_timezone(&Utc)),
+        })
+        .collect())
 }
 
 pub async fn get_users(

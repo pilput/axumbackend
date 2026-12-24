@@ -11,7 +11,7 @@ use crate::http::extract::{VBind, VPath, VQuery, bind_message};
 use crate::http::response::ApiResponse;
 use crate::infra::database::DbPool;
 use crate::models::stats::UserStatsResponse;
-use crate::models::user::{AvatarUploadResponse, UserResponse};
+use crate::models::user::{AvatarUploadResponse, SitemapUser, UserResponse};
 use crate::models::user_follow::{FollowResponse, FollowStats, FollowStatusResponse};
 use crate::services;
 use crate::state::AppState;
@@ -29,6 +29,8 @@ use axum::{
 const MAX_AVATAR_SIZE: u64 = 5 * 1024 * 1024;
 /// Object key prefix for avatars; matches echobackend.
 const AVATAR_PREFIX: &str = "users/avatars";
+/// The sitemap protocol allows at most 50,000 URLs per file.
+const SITEMAP_USERS_LIMIT: i64 = 50_000;
 
 impl From<services::user::UserError> for AppError {
     fn from(err: services::user::UserError) -> Self {
@@ -141,6 +143,19 @@ pub async fn get_users(
         total,
         limit,
         offset,
+    )))
+}
+
+/// Public list of writers for the frontend's `/users/sitemap.xml`.
+pub async fn get_users_for_sitemap(
+    State(pool): State<DbPool>,
+) -> Result<Json<ApiResponse<Vec<SitemapUser>>>, AppError> {
+    let users = services::user::get_users_for_sitemap(&pool, SITEMAP_USERS_LIMIT)
+        .await
+        .map_err(db_error("Failed to get users for sitemap"))?;
+    Ok(Json(ApiResponse::success_with_message(
+        "Successfully retrieved users for sitemap",
+        users,
     )))
 }
 
@@ -439,6 +454,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/users", get(get_users).post(create_user))
         .route("/api/users/stats", get(get_user_stats))
+        .route("/api/users/sitemap", get(get_users_for_sitemap))
         .route("/api/users/me", get(get_me))
         .route(
             "/api/users/me/image",

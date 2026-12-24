@@ -10,6 +10,13 @@ pub struct User {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
+pub struct SitemapUser {
+    pub username: String,
+    pub created_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub struct Profile {
     pub id: i32,
     pub user_id: Uuid,
