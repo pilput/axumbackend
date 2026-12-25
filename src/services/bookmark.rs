@@ -1,6 +1,7 @@
 use crate::entities::{bookmark_folders, post_bookmarks, posts};
 use crate::models::bookmark::{BookmarkFolderResponse, BookmarkResponse, ToggleBookmarkResponse};
 use crate::models::post::Post;
+use crate::services::guild_access::load_public_guild_briefs;
 use crate::services::pagination::paginate;
 use crate::services::user_hydration;
 use chrono::Utc;
@@ -109,6 +110,8 @@ async fn hydrate_bookmarks(
         .collect();
     let authors =
         user_hydration::load_user_brief_map(db, posts_by_id.values().map(|p| p.created_by)).await?;
+    let guilds =
+        load_public_guild_briefs(db, posts_by_id.values().filter_map(|p| p.guild_id)).await?;
 
     let folder_ids: HashSet<Uuid> = bookmarks.iter().filter_map(|b| b.folder_id).collect();
     let folders_by_id: HashMap<Uuid, bookmark_folders::Model> = if folder_ids.is_empty() {
@@ -129,8 +132,10 @@ async fn hydrate_bookmarks(
         .map(|bookmark| {
             let post = posts_by_id.get(&bookmark.post_id).cloned().map(|model| {
                 let author = model.created_by;
+                let guild = model.guild_id.and_then(|id| guilds.get(&id).cloned());
                 let mut post = Post::from_entity(model, None, Vec::new(), false);
                 post.user = authors.get(&author).cloned();
+                post.guild = guild;
                 post
             });
             let folder = bookmark

@@ -98,6 +98,28 @@ impl GuildListQuery {
     }
 }
 
+/// `GET /api/guilds/me`: pagination plus `?can_publish=true`. The flag is a
+/// string so that any other value means "no filter", as in echobackend.
+#[derive(Deserialize, Validate)]
+pub struct MyGuildsQuery {
+    #[garde(skip)]
+    pub limit: Option<String>,
+    #[garde(skip)]
+    pub offset: Option<String>,
+    #[garde(skip)]
+    pub can_publish: Option<String>,
+}
+
+impl MyGuildsQuery {
+    pub fn resolve(&self) -> (i64, i64) {
+        crate::dto::validation::parse_pagination(self.offset.as_deref(), self.limit.as_deref(), 20)
+    }
+
+    pub fn publishable_only(&self) -> bool {
+        self.can_publish.as_deref() == Some("true")
+    }
+}
+
 /// Channel history query: `?limit=` (default 50, max 100) and the
 /// `?before=<message id>` cursor.
 #[derive(Deserialize, Validate)]

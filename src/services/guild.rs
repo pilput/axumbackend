@@ -1,8 +1,8 @@
 use crate::domain::slug;
 use crate::entities::{guild_channels, guild_members, guilds};
 use crate::models::guild::{
-    GUILD_DEFAULT_CHANNEL_NAME, GUILD_ROLE_MEMBER, GUILD_ROLE_OWNER, GuildMemberResponse,
-    GuildResponse, is_guild_manager,
+    GUILD_DEFAULT_CHANNEL_NAME, GUILD_MANAGER_ROLES, GUILD_ROLE_MEMBER, GUILD_ROLE_OWNER,
+    GuildMemberResponse, GuildResponse, is_guild_manager,
 };
 use crate::services::pagination::paginate;
 use crate::services::user_hydration::load_user_brief_map;
@@ -112,7 +112,7 @@ async fn find_guild_by_slug(
 
 /// Returns `None` when `user_id` is absent or the user is not a member, so
 /// callers can treat "anonymous" and "not joined" alike.
-async fn lookup_membership(
+pub(crate) async fn lookup_membership(
     db: &DatabaseConnection,
     guild_id: Uuid,
     user_id: Option<Uuid>,
@@ -329,16 +329,23 @@ pub async fn list_guilds(
 }
 
 /// Lists the guilds the caller belongs to, including private ones, most
-/// recently joined first.
+/// recently joined first. `publishable_only` keeps those the caller may
+/// publish posts under (see `guild_access::access_for`).
 pub async fn list_my_guilds(
     db: &DatabaseConnection,
     user_id: Uuid,
+    publishable_only: bool,
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<GuildResponse>, i64), GuildError> {
-    let query = guilds::Entity::find()
+    let mut query = guilds::Entity::find()
         .join(JoinType::InnerJoin, guilds::Relation::GuildMembers.def())
         .filter(guild_members::Column::UserId.eq(user_id));
+    if publishable_only {
+        query = query
+            .filter(guilds::Column::IsPublic.eq(true))
+            .filter(guild_members::Column::Role.is_in(GUILD_MANAGER_ROLES));
+    }
 
     let (models, total) = paginate(
         db,

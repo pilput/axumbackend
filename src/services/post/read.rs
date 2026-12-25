@@ -2,6 +2,7 @@ use super::{active_posts, find_active_post};
 use crate::entities::{posts, posts_to_tags, tags, users};
 use crate::infra::cache;
 use crate::models::post::{Post, SitemapPost};
+use crate::services::guild_access::load_public_guild_briefs;
 use crate::services::pagination::paginate;
 use chrono::Utc;
 use sea_orm::sea_query::extension::postgres::PgExpr;
@@ -41,16 +42,24 @@ fn get_order_dir(dir: Option<SortDirection>) -> Order {
     }
 }
 
+/// The response for a single post with its author, tags and guild label.
 pub(super) async fn hydrate_post(
-    post: &posts::Model,
-    user: Option<users::Model>,
-    tags: Vec<tags::Model>,
-    truncate_body: bool,
+    db: &DatabaseConnection,
+    post: posts::Model,
 ) -> Result<Post, DbErr> {
-    Ok(Post::from_entity(post.clone(), user, tags, truncate_body))
+    let user = post.find_related(users::Entity).one(db).await?;
+    let tags = post.find_related(tags::Entity).all(db).await?;
+    let guild = load_public_guild_briefs(db, post.guild_id)
+        .await?
+        .into_values()
+        .next();
+    let mut response = Post::from_entity(post, user, tags, false);
+    response.guild = guild;
+    Ok(response)
 }
 
-async fn hydrate_posts(
+/// [`hydrate_post`] for a page of posts, with a fixed number of queries.
+pub(super) async fn hydrate_posts(
     db: &DatabaseConnection,
     posts: Vec<posts::Model>,
     truncate_body: bool,
@@ -101,14 +110,19 @@ async fn hydrate_posts(
         map
     };
 
-    let mut hydrated = Vec::with_capacity(posts.len());
-    for post in &posts {
-        let user = users_map.get(&post.created_by).cloned();
-        let tags = tags_map.get(&post.id).cloned().unwrap_or_default();
-        hydrated.push(hydrate_post(post, user, tags, truncate_body).await?);
-    }
+    let guilds = load_public_guild_briefs(db, posts.iter().filter_map(|p| p.guild_id)).await?;
 
-    Ok(hydrated)
+    Ok(posts
+        .into_iter()
+        .map(|post| {
+            let user = users_map.get(&post.created_by).cloned();
+            let tags = tags_map.get(&post.id).cloned().unwrap_or_default();
+            let guild = post.guild_id.and_then(|id| guilds.get(&id).cloned());
+            let mut response = Post::from_entity(post, user, tags, truncate_body);
+            response.guild = guild;
+            response
+        })
+        .collect())
 }
 
 /// Full filter for `GET /api/posts`, mirroring echobackend's `PostQueryFilter`
@@ -199,11 +213,7 @@ pub async fn get_post_by_id(
     let post = find_active_post(db, id).await?;
 
     match post {
-        Some(post) => {
-            let user = post.find_related(users::Entity).one(db).await?;
-            let tags = post.find_related(tags::Entity).all(db).await?;
-            Ok(Some(hydrate_post(&post, user, tags, false).await?))
-        }
+        Some(post) => Ok(Some(hydrate_post(db, post).await?)),
         None => Ok(None),
     }
 }
@@ -552,11 +562,7 @@ pub async fn get_post_by_username_and_slug(
         .await?;
 
     match post {
-        Some(post) => {
-            let user = post.find_related(users::Entity).one(db).await?;
-            let tags = post.find_related(tags::Entity).all(db).await?;
-            Ok(Some(hydrate_post(&post, user, tags, false).await?))
-        }
+        Some(post) => Ok(Some(hydrate_post(db, post).await?)),
         None => Ok(None),
     }
 }

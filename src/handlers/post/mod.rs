@@ -1,5 +1,6 @@
 mod crud;
 mod engagement;
+mod guild;
 mod moderation;
 mod stats;
 
@@ -14,7 +15,7 @@ use axum::{
     extract::{DefaultBodyLimit, FromRequestParts},
     http::request::Parts,
     middleware,
-    routing::{get, post},
+    routing::{delete, get, post, put},
 };
 use std::time::Duration;
 use uuid::Uuid;
@@ -119,6 +120,15 @@ pub fn routes() -> Router<AppState> {
             get(crud::get_my_post)
                 .put(crud::update_my_post)
                 .delete(crud::delete_my_post),
+        )
+        .route(
+            "/api/posts/me/{id}/guild",
+            put(guild::publish_to_guild).delete(guild::withdraw_from_guild),
+        )
+        .route("/api/guilds/{slug}/posts", get(guild::list_guild_posts))
+        .route(
+            "/api/guilds/{slug}/posts/{id}",
+            delete(guild::remove_from_guild),
         )
         .route("/api/posts/feed/for-you", get(crud::get_posts_for_you))
         .route(

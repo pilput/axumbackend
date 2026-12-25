@@ -1,10 +1,12 @@
 //! Post queries and writes. `read` holds the list/detail queries, `write` the
-//! create/update/delete paths and tag syncing; the shared active-author
-//! helpers live here.
+//! create/update/delete paths and tag syncing, `guild` the posts published
+//! under a guild; the shared active-author helpers live here.
 
+mod guild;
 mod read;
 mod write;
 
+pub use guild::*;
 pub use read::*;
 pub use write::*;
 

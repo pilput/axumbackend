@@ -1,8 +1,8 @@
 use crate::dto::common::PaginationQuery;
 use crate::dto::guild::{
     CreateGuildChannelRequest, CreateGuildMessageRequest, CreateGuildRequest, GuildChannelPath,
-    GuildListQuery, GuildMessagePath, GuildMessagesQuery, GuildSlugPath, UpdateGuildChannelRequest,
-    UpdateGuildMessageRequest, UpdateGuildRequest,
+    GuildListQuery, GuildMessagePath, GuildMessagesQuery, GuildSlugPath, MyGuildsQuery,
+    UpdateGuildChannelRequest, UpdateGuildMessageRequest, UpdateGuildRequest,
 };
 use crate::http::auth::{AuthUser, OptionalAuthUser};
 use crate::http::error::AppError;
@@ -138,12 +138,18 @@ pub async fn list_guilds(
 pub async fn get_my_guilds(
     State(pool): State<DbPool>,
     auth_user: AuthUser,
-    VQuery(query): VQuery<PaginationQuery>,
+    VQuery(query): VQuery<MyGuildsQuery>,
 ) -> Result<Json<ApiResponse<Vec<GuildResponse>>>, AppError> {
-    let (limit, offset) = query.resolve(20);
-    let (guilds, total) = services::guild::list_my_guilds(&pool, auth_user.id, limit, offset)
-        .await
-        .map_err(map_guild_error("Failed to fetch guilds"))?;
+    let (limit, offset) = query.resolve();
+    let (guilds, total) = services::guild::list_my_guilds(
+        &pool,
+        auth_user.id,
+        query.publishable_only(),
+        limit,
+        offset,
+    )
+    .await
+    .map_err(map_guild_error("Failed to fetch guilds"))?;
     Ok(Json(ApiResponse::with_meta_message(
         "Guilds fetched successfully",
         guilds,

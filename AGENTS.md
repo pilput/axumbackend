@@ -43,6 +43,7 @@ src/
 
 - `dto/` vs `models/`: request/query types go in `dto/`, anything serialized back to the client goes in `models/`. Services may take a request DTO as input but return `models/` types.
 - `src/entities/` — SeaORM `DeriveEntityModel` structs mirroring DB tables. Do not confuse with `models/`.
+- **Guild publishing**: `posts.guild_id` is nullable (`NULL` = personal post); `created_by` stays the author. Who may publish or remove is decided only in `services/guild_access.rs` (`access_for`). Post responses come from `services/post/read.rs` (`hydrate_post` / `hydrate_posts`), which add the guild label and hide private guilds. The column is migrated by echobackend (`20261225090000_add_post_guild.sql`).
 - `src/http/auth.rs` — `AuthUser` (JWT Bearer), `OptionalAuthUser` and `AdminUser` extractors. `AdminUser` reads `users.is_super_admin` from the DB (never the JWT claim; 401 "Failed to validate privileges" / 403 "Insufficient privileges"); `http::auth::is_super_admin(db, id)` is the in-handler check (false on error). Auth business logic lives in `services/auth/`.
 - `src/handlers/auth/web.rs` — axum-only browser sessions: the refresh token is only ever in an `HttpOnly` cookie. Never return it in a body there, never read the cookie in the JSON (native) auth routes, and never make web GitHub codes redeemable through JSON.
 - `src/http/client_ip.rs` — `ClientIp` / `RequestClient` extractors (echobackend `c.RealIP()` honouring `HTTP_TRUST_PROXY`, plus User-Agent as `domain::client::ClientInfo`). Never read `X-Forwarded-For` directly.

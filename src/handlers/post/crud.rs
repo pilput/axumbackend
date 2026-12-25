@@ -29,8 +29,22 @@ impl From<services::post::PostWriteError> for AppError {
             services::post::PostWriteError::NotAuthor => {
                 AppError::Forbidden("You are not the post author".to_string())
             }
+            services::post::PostWriteError::GuildPublishForbidden => {
+                AppError::Forbidden(services::post::PUBLISH_FORBIDDEN_MESSAGE.to_string())
+            }
             services::post::PostWriteError::Db(e) => AppError::from(e),
         }
+    }
+}
+
+/// Adds the endpoint `message`, except to a guild refusal, which explains
+/// itself (echobackend `respondPostError`).
+fn map_write_error(
+    message: &'static str,
+) -> impl FnOnce(services::post::PostWriteError) -> AppError {
+    move |err| match err {
+        services::post::PostWriteError::GuildPublishForbidden => AppError::from(err),
+        other => AppError::from(other).context(message),
     }
 }
 
@@ -54,6 +68,7 @@ pub async fn create_post(
     // echobackend `c.Bind` failure: 400 "Failed to create post"; an empty
     // body binds to the zero value and fails validation (422 `required`).
     let VBind(req) = body.map_err(bind_message("Failed to create post"))?;
+    let guild_id = req.guild_id();
     let post = services::post::create_post(
         &pool,
         services::post::CreatePostInput {
@@ -63,11 +78,12 @@ pub async fn create_post(
             body: req.body,
             published: req.published,
             tags: req.tags,
+            guild_id,
         },
         auth_user.id,
     )
     .await
-    .map_err(|e| AppError::from(e).context("Failed to create post"))?;
+    .map_err(map_write_error("Failed to create post"))?;
 
     Ok((
         axum::http::StatusCode::CREATED,
@@ -399,7 +415,7 @@ pub async fn update_my_post(
     let VBind(req) = body.map_err(bind_message("Failed to update post"))?;
     let post = services::post::update_post(&pool, post_id, Some(auth_user.id), update_input(req))
         .await
-        .map_err(|e| AppError::from(e).context("Failed to update post"))?;
+        .map_err(map_write_error("Failed to update post"))?;
     Ok(Json(ApiResponse::success_with_message(
         "Post updated successfully",
         post,

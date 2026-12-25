@@ -1,4 +1,4 @@
-use crate::dto::validation::{parse_pagination, required};
+use crate::dto::validation::{parse_canonical_uuid, parse_pagination, required, uuid_or_empty};
 use crate::services;
 use garde::Validate;
 use serde::Deserialize;
@@ -21,6 +21,30 @@ pub struct CreatePostRequest {
     pub published: bool,
     #[garde(skip)]
     pub tags: Vec<String>,
+    /// Publishes the post under a guild; absent or empty makes a personal post.
+    #[garde(inner(custom(uuid_or_empty)))]
+    pub guild_id: Option<String>,
+}
+
+impl CreatePostRequest {
+    pub fn guild_id(&self) -> Option<uuid::Uuid> {
+        self.guild_id.as_deref().and_then(parse_canonical_uuid)
+    }
+}
+
+/// echobackend `SetPostGuildRequest`: `guild_id` `required,uuid`.
+#[derive(Deserialize, Validate, Default)]
+#[serde(default)]
+pub struct SetPostGuildRequest {
+    #[garde(custom(required), custom(uuid_or_empty))]
+    pub guild_id: String,
+}
+
+impl SetPostGuildRequest {
+    /// The requested guild; validation has already rejected anything else.
+    pub fn guild_id(&self) -> uuid::Uuid {
+        parse_canonical_uuid(&self.guild_id).unwrap_or_default()
+    }
 }
 
 /// Mirrors echobackend's `UpdatePostRequest` (`internal/dto/post.go`), which
@@ -263,6 +287,7 @@ mod tests {
             body: "This is a valid body with more than 10 characters".into(),
             published: true,
             tags: vec!["rust".into()],
+            guild_id: None,
         };
         assert!(req.validate().is_ok());
     }
@@ -277,6 +302,7 @@ mod tests {
             body: "Valid body text here".into(),
             published: true,
             tags: vec![],
+            guild_id: None,
         };
         assert!(req.validate().is_err());
 
@@ -288,6 +314,7 @@ mod tests {
             body: "Valid body text here".into(),
             published: true,
             tags: vec![],
+            guild_id: None,
         };
         assert!(req2.validate().is_err());
 
@@ -299,6 +326,7 @@ mod tests {
             body: "Too short".into(),
             published: true,
             tags: vec![],
+            guild_id: None,
         };
         assert!(req3.validate().is_err());
     }

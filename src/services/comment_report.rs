@@ -292,6 +292,7 @@ mod tests {
             view_count: None,
             like_count: None,
             bookmark_count: None,
+            guild_id: None,
         }
     }
 

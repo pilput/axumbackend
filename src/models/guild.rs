@@ -1,7 +1,7 @@
 use super::user::User;
 use crate::entities::{guild_channel_messages, guild_channels, guild_members, guilds};
 use chrono::{DateTime, FixedOffset, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Guild member roles. The owner row is created together with the guild and
@@ -9,6 +9,8 @@ use uuid::Uuid;
 pub const GUILD_ROLE_OWNER: &str = "owner";
 pub const GUILD_ROLE_ADMIN: &str = "admin";
 pub const GUILD_ROLE_MEMBER: &str = "member";
+/// The roles that may administer a guild.
+pub const GUILD_MANAGER_ROLES: [&str; 2] = [GUILD_ROLE_OWNER, GUILD_ROLE_ADMIN];
 
 /// The channel every guild is created with.
 pub const GUILD_DEFAULT_CHANNEL_NAME: &str = "general";
@@ -26,11 +28,32 @@ pub const GUILD_EVENT_MESSAGE_UPDATED: &str = "message.updated";
 pub const GUILD_EVENT_MESSAGE_DELETED: &str = "message.deleted";
 
 pub fn is_guild_manager(role: &str) -> bool {
-    role == GUILD_ROLE_OWNER || role == GUILD_ROLE_ADMIN
+    GUILD_MANAGER_ROLES.contains(&role)
 }
 
 fn to_utc(value: DateTime<FixedOffset>) -> DateTime<Utc> {
     value.with_timezone(&Utc)
+}
+
+/// The guild label on a post (echobackend `guildref.Brief`). Only public
+/// guilds are ever turned into one.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct GuildBrief {
+    pub id: Uuid,
+    pub name: String,
+    pub slug: String,
+    pub avatar_url: Option<String>,
+}
+
+impl From<guilds::Model> for GuildBrief {
+    fn from(guild: guilds::Model) -> Self {
+        Self {
+            id: guild.id,
+            name: guild.name,
+            slug: guild.slug,
+            avatar_url: guild.avatar_url,
+        }
+    }
 }
 
 #[derive(Serialize, Clone)]

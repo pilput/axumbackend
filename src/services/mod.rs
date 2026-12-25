@@ -8,6 +8,7 @@ pub mod comment_report;
 pub mod corporate_action;
 pub mod exchange_rate;
 pub mod guild;
+pub mod guild_access;
 pub mod guild_channel;
 pub mod holding;
 pub mod notification;

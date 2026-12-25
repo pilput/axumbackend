@@ -18,6 +18,9 @@ pub struct Model {
     pub view_count: Option<i64>,
     pub like_count: Option<i64>,
     pub bookmark_count: Option<i64>,
+    /// Set when the post is published under a guild; `created_by` stays the
+    /// author either way.
+    pub guild_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -34,6 +37,14 @@ pub enum Relation {
         on_delete = "Cascade"
     )]
     Users,
+    #[sea_orm(
+        belongs_to = "super::guilds::Entity",
+        from = "Column::GuildId",
+        to = "super::guilds::Column::Id",
+        on_update = "NoAction",
+        on_delete = "SetNull"
+    )]
+    Guilds,
     #[sea_orm(has_many = "super::posts_to_tags::Entity")]
     PostsToTags,
     #[sea_orm(has_many = "super::post_likes::Entity")]
@@ -57,6 +68,12 @@ impl Related<super::post_comments::Entity> for Entity {
 impl Related<super::users::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Users.def()
+    }
+}
+
+impl Related<super::guilds::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::Guilds.def()
     }
 }
 

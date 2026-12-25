@@ -31,6 +31,16 @@ pub fn is_canonical_uuid(raw: &str) -> bool {
         })
 }
 
+/// go-playground `omitempty,uuid`: empty passes, anything else must be a
+/// canonical UUID (tag `uuid`).
+pub fn uuid_or_empty(value: &str, _: &()) -> garde::Result {
+    if value.is_empty() || is_canonical_uuid(value) {
+        Ok(())
+    } else {
+        Err(garde::Error::new("uuid"))
+    }
+}
+
 /// Parses `raw` only when it is a canonical UUID ([`is_canonical_uuid`]).
 pub fn parse_canonical_uuid(raw: &str) -> Option<uuid::Uuid> {
     if is_canonical_uuid(raw) {

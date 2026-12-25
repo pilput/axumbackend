@@ -1,3 +1,4 @@
+use super::guild::GuildBrief;
 use super::tag::Tag;
 use super::user::User;
 use chrono::{DateTime, FixedOffset, Utc};
@@ -36,6 +37,9 @@ pub struct Post {
     pub bookmark_count: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<User>,
+    /// Absent for personal posts and while the guild is private.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guild: Option<GuildBrief>,
     /// echobackend `json:"tags,omitempty"`: may be absent in cached JSON.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<Tag>,
@@ -97,6 +101,7 @@ impl Post {
             like_count: post.like_count.unwrap_or_default(),
             bookmark_count: post.bookmark_count.unwrap_or_default(),
             user: user.map(Into::into),
+            guild: None,
             tags: tags.into_iter().map(Into::into).collect(),
         }
     }
@@ -177,6 +182,7 @@ mod tests {
             view_count: Some(5),
             like_count: Some(2),
             bookmark_count: Some(1),
+            guild_id: None,
         }
     }
 
@@ -220,8 +226,9 @@ mod tests {
                 .is_some_and(serde_json::Value::is_null)
         );
         assert_eq!(json["published"], serde_json::json!(true));
-        // `user`/`tags` stay omitempty, `created_by` is never sent.
+        // `user`/`guild`/`tags` stay omitempty, `created_by` is never sent.
         assert!(json.get("user").is_none());
+        assert!(json.get("guild").is_none());
         assert!(json.get("tags").is_none());
         assert!(json.get("created_by").is_none());
     }

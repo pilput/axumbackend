@@ -1,12 +1,13 @@
+use super::guild::can_publish;
 use super::read::hydrate_post;
 use super::{find_active_post, get_post_by_id};
-use crate::entities::{posts, posts_to_tags, tags, users};
+use crate::entities::{posts, posts_to_tags, tags};
 use crate::models::post::Post;
 use chrono::Utc;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-    ModelTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
+    QueryFilter, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::HashSet;
 
@@ -118,6 +119,8 @@ pub struct CreatePostInput {
     pub body: String,
     pub published: bool,
     pub tags: Vec<String>,
+    /// Publishes the post under a guild; `None` makes a personal post.
+    pub guild_id: Option<uuid::Uuid>,
 }
 
 pub struct UpdatePostInput {
@@ -140,6 +143,8 @@ pub enum PostWriteError {
     NotFound,
     /// No-op owner update on someone else's post (echobackend `ErrNotAuthor`).
     NotAuthor,
+    /// The author may not publish under the post's guild.
+    GuildPublishForbidden,
     Db(DbErr),
 }
 
@@ -161,6 +166,12 @@ pub async fn create_post(
     {
         return Err(PostWriteError::SpamRejected(reason));
     }
+    // Checked before anything is written, tags included.
+    if let Some(guild_id) = input.guild_id
+        && !can_publish(db, guild_id, creator_id).await?
+    {
+        return Err(PostWriteError::GuildPublishForbidden);
+    }
 
     let now = Utc::now();
     let txn = db.begin().await?;
@@ -177,6 +188,7 @@ pub async fn create_post(
         view_count: Set(Some(0)),
         like_count: Set(Some(0)),
         bookmark_count: Set(Some(0)),
+        guild_id: Set(input.guild_id),
         ..Default::default()
     }
     .insert(&txn)
@@ -184,11 +196,7 @@ pub async fn create_post(
 
     replace_post_tags(&txn, post.id, &input.tags).await?;
     txn.commit().await?;
-    let user = post.find_related(users::Entity).one(db).await?;
-    let tags = post.find_related(tags::Entity).all(db).await?;
-    hydrate_post(&post, user, tags, false)
-        .await
-        .map_err(PostWriteError::from)
+    Ok(hydrate_post(db, post).await?)
 }
 
 /// echobackend `IsAuthor`: `None` when the post is missing or its author is
@@ -246,6 +254,41 @@ fn check_update_spam(input: &UpdatePostInput) -> Result<(), PostWriteError> {
     }
 }
 
+/// Whether the update changes what readers see. Unpublishing alone does not.
+fn changes_content(input: &UpdatePostInput) -> bool {
+    let updates = PostColumnUpdates::from_input(input);
+    updates.title.is_some()
+        || updates.body.is_some()
+        || updates.slug.is_some()
+        || updates.photo_url.is_some()
+        || updates.published == Some(true)
+        || input.tags.is_some()
+}
+
+/// Stops an author who lost the right to publish as a guild from changing what
+/// appears under its name (echobackend `ensureGuildEditAllowed`).
+async fn ensure_guild_edit_allowed(
+    db: &DatabaseConnection,
+    post_id: uuid::Uuid,
+    user_id: uuid::Uuid,
+    input: &UpdatePostInput,
+) -> Result<(), PostWriteError> {
+    if !changes_content(input) {
+        return Ok(());
+    }
+    // Someone else's post is left to the owner-scoped update to reject.
+    let guild_id = find_active_post(db, post_id)
+        .await?
+        .filter(|post| post.created_by == user_id)
+        .and_then(|post| post.guild_id);
+    if let Some(guild_id) = guild_id
+        && !can_publish(db, guild_id, user_id).await?
+    {
+        return Err(PostWriteError::GuildPublishForbidden);
+    }
+    Ok(())
+}
+
 /// Updates a post, mirroring echobackend's `UpdatePost` (`owner: None`, admin
 /// `PUT /api/posts/{id}`) and `UpdateMyPost` (`owner: Some(user)`, `PUT
 /// /api/posts/me/{id}`):
@@ -265,6 +308,9 @@ pub async fn update_post(
     input: UpdatePostInput,
 ) -> Result<Post, PostWriteError> {
     check_update_spam(&input)?;
+    if let Some(owner) = owner {
+        ensure_guild_edit_allowed(db, post_id, owner, &input).await?;
+    }
 
     let updates = PostColumnUpdates::from_input(&input);
     if updates.is_empty() && input.tags.is_none() {
@@ -322,9 +368,7 @@ pub async fn update_post(
     }
     txn.commit().await?;
 
-    let user = post.find_related(users::Entity).one(db).await?;
-    let tags = post.find_related(tags::Entity).all(db).await?;
-    Ok(hydrate_post(&post, user, tags, false).await?)
+    Ok(hydrate_post(db, post).await?)
 }
 
 /// Hard delete (echobackend `DeletePostByID` / `DeletePostByOwner`; child rows
@@ -392,6 +436,21 @@ mod tests {
             published: None,
             tags: None,
         }
+    }
+
+    #[test]
+    fn unpublishing_is_not_a_content_change() {
+        let with = |change: fn(&mut UpdatePostInput)| {
+            let mut input = update_input();
+            change(&mut input);
+            changes_content(&input)
+        };
+        assert!(!with(|_| {}));
+        assert!(!with(|input| input.published = Some(false)));
+        assert!(!with(|input| input.title = Some(String::new())));
+        assert!(with(|input| input.published = Some(true)));
+        assert!(with(|input| input.title = Some("A new title".into())));
+        assert!(with(|input| input.tags = Some(Vec::new())));
     }
 
     #[test]
